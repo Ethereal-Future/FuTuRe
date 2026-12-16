@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next';
-import { useLocation } from 'react-router-dom';
 import { SUPPORTED_LANGUAGES, RTL_LANGUAGES } from '../i18n';
+import { useRTL } from '../hooks/useRTL';
 import { storeLanguage } from '../utils/detectLanguage';
 
 /**
@@ -24,7 +24,9 @@ function getPageTitleKey(pathname = '/') {
  */
 export function LanguageSelector({ className = '' }) {
   const { i18n, t } = useTranslation();
-  const location = useLocation();
+
+  // Keep <html lang/dir> in step with the active locale, including on first mount.
+  useRTL();
 
   const handleChange = (e) => {
     const lang = e.target.value;
@@ -33,7 +35,7 @@ export function LanguageSelector({ className = '' }) {
       const htmlRoot = document.documentElement;
       htmlRoot.lang = lang;
       htmlRoot.dir = RTL_LANGUAGES.has(lang) ? 'rtl' : 'ltr';
-      const titleKey = getPageTitleKey(location?.pathname);
+      const titleKey = getPageTitleKey(window.location.pathname);
       document.title = i18n.t(titleKey);
       const metaDesc = document.querySelector('meta[name="description"]');
       if (metaDesc) metaDesc.setAttribute('content', i18n.t('app.description'));
