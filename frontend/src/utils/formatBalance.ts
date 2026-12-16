@@ -18,10 +18,13 @@ export function formatBalance(
   // Very small non-zero: show in fixed notation with max precision
   if (num > 0 && num < 0.0000001) return '< 0.0000001';
 
-  return new Intl.NumberFormat(resolveLocale(locale), {
+  const formatter = new Intl.NumberFormat(resolveLocale(locale), {
     minimumFractionDigits: 0,
     maximumFractionDigits: decimals,
-  }).format(num);
+  });
+  const formatted = formatter.format(num);
+  // Negative amounts that round to zero must not keep their sign ("-0")
+  return formatted === formatter.format(-0) ? formatter.format(0) : formatted;
 }
 
 export function formatBalanceWithAsset(

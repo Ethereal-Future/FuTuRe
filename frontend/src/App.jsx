@@ -21,6 +21,7 @@ import { useWebSocket } from './hooks/useWebSocket';
 import { useMessages } from './hooks/useMessages';
 import { usePWA } from './hooks/usePWA';
 import { useOfflineQueue } from './hooks/useOfflineQueue';
+import { fetchAccountSequence } from './api/accountSequence';
 import { useRTL } from './hooks/useRTL';
 import { useUIState } from './hooks/useUIState';
 import { useAccountLabel } from './hooks/useAccountLabel';
@@ -186,7 +187,14 @@ function App() {
     pushEnabled,
     enablePush,
   } = usePWA();
-  const { queue: queueOffline, dequeue, pendingItems, pendingCount } = useOfflineQueue();
+  const {
+    queue: queueOffline,
+    replayAll,
+    pendingCount,
+    sequenceDrift,
+    resignDrifted,
+    discardStale,
+  } = useOfflineQueue();
   const { isDark, toggleTheme } = useTheme();
   useRTL();
   const prefersReduced = useReducedMotion();
@@ -315,28 +323,36 @@ function App() {
     resetForm();
   };
   const confirmClearNo = () => hideClearConfirm();
+
+  const replayQueued = async () => {
     if (!replaySecret) return;
     setShowReplayPrompt(false);
-    let anyFailed = false;
-    for (const item of pendingItems) {
-      try {
-        await sendStellarPayment({
-          sourceSecret: replaySecret,
-          destination: item.destination,
-          amount: item.amount,
-          assetCode: item.assetCode,
-        });
-        await dequeue(item.id);
-      } catch (error) {
-        anyFailed = true;
-        logError(error, { context: 'replayQueued' });
-      }
-    }
-    setReplaySecret('');
-    if (anyFailed) msg.error('Some queued payments failed to send. Please retry.');
-    else {
-      msg.success('All queued payments sent.');
-      checkBalance();
+    try {
+      // Submitting from the drift prompt is the user's consent to re-sign.
+      if (sequenceDrift) await resignDrifted();
+      const { sent, failed, drifted } = await replayAll(async (item) => {
+        try {
+          await sendStellarPayment({
+            sourceSecret: replaySecret,
+            destination: item.destination,
+            amount: item.amount,
+            assetCode: item.assetCode,
+          });
+        } catch (error) {
+          logError(error, { context: 'replayQueued' });
+          throw error;
+        }
+      });
+      if (drifted) setShowReplayPrompt(true);
+      if (failed > 0) msg.error('Some queued payments failed to send. Please retry.');
+      else if (sent > 0 && !drifted) msg.success('All queued payments sent.');
+      if (sent > 0) checkBalance();
+    } catch (error) {
+      logError(error, { context: 'replayQueued' });
+      msg.error(getFriendlyError(error));
+      setShowReplayPrompt(true);
+    } finally {
+      setReplaySecret('');
     }
   };
 
@@ -408,6 +424,8 @@ function App() {
       dispatch({ type: A.SET_BALANCE, payload: data });
       setBalanceCachedAt(null);
       saveBalance(account.publicKey, data).catch(() => {});
+      // Baseline used to detect sequence drift for payments queued while offline
+      fetchAccountSequence(account.publicKey).catch(() => {});
     } catch (error) {
       logError(error, { context: 'checkBalance' });
       // A response object means the server was reachable and actually
@@ -569,6 +587,7 @@ function App() {
           destination: payload.destination,
           amount: payload.amount,
           assetCode: payload.assetCode,
+          sourceAccount: account.publicKey,
         });
         msg.info(
           "You are offline. Payment queued — you'll be prompted to re-enter your secret key when back online.",
@@ -2101,6 +2120,16 @@ function App() {
                     You have {pendingCount} queued payment{pendingCount > 1 ? 's' : ''} waiting to
                     be sent. Enter your secret key to authorise {pendingCount > 1 ? 'them' : 'it'}.
                   </p>
+                  {sequenceDrift && (
+                    <p role="alert">
+                      Sending stopped: your account was used elsewhere since{' '}
+                      {sequenceDrift.staleIds.length > 1
+                        ? `${sequenceDrift.staleIds.length} of these payments were`
+                        : 'one of these payments was'}{' '}
+                      queued. Check your transaction history first in case they were already sent,
+                      then re-sign to send everything or discard the out-of-date ones.
+                    </p>
+                  )}
                   <label htmlFor="replay-secret" className="sr-only">
                     Secret key
                   </label>
@@ -2121,10 +2150,22 @@ function App() {
                       type="button"
                       onClick={replayQueued}
                       disabled={!replaySecret}
-                      aria-label="Send queued payments"
+                      aria-label={
+                        sequenceDrift ? 'Re-sign and send queued payments' : 'Send queued payments'
+                      }
                     >
-                      Send now
+                      {sequenceDrift ? 'Re-sign and send' : 'Send now'}
                     </button>
+                    {sequenceDrift && (
+                      <button
+                        type="button"
+                        className="btn-clear"
+                        onClick={discardStale}
+                        aria-label="Discard out-of-date queued payments"
+                      >
+                        Discard
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn-clear"

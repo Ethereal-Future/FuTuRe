@@ -10,6 +10,7 @@ import {
   findInvalidAddressChars,
 } from '../utils/validateStellarAddress';
 import { useMessages } from '../hooks/useMessages';
+import { loadStoredContacts, purgeContactFromStorage } from '../utils/addressBookStorage';
 
 /**
  * AddressBook — manage saved recipients synced with the backend.
@@ -39,7 +40,7 @@ export function AddressBook({ onSelect, prefillAddress = '' }) {
       .then((data) => { setContacts(data); setSynced(true); })
       .catch(() => {
         // not authenticated – load from localStorage
-        try { setContacts(JSON.parse(localStorage.getItem('stellar_address_book')) ?? []); } catch { /* */ }
+        setContacts(loadStoredContacts().map((c) => ({ ...c, localOnly: true })));
         setSynced(true);
       });
   }, [open, synced]);
@@ -84,7 +85,7 @@ export function AddressBook({ onSelect, prefillAddress = '' }) {
       setContacts(prev => [...prev, contact]);
     } catch {
       // fallback: local only
-      const entry = { id: Date.now().toString(), name: newName.trim(), address };
+      const entry = { id: Date.now().toString(), name: newName.trim(), address, localOnly: true };
       setContacts(prev => [...prev, entry]);
     }
     setNewName('');
@@ -96,15 +97,18 @@ export function AddressBook({ onSelect, prefillAddress = '' }) {
 
   const remove = useCallback(async (contact) => {
     setContacts(prev => prev.filter(c => c.address !== contact.address));
-    if (contact.id) {
+    // Local-only contacts don't exist on the backend, so there is nothing to delete there
+    if (contact.id && !contact.localOnly) {
       try { 
         await deleteContact(contact.id); 
       } catch (error) {
         // Rollback on failure
         setContacts(prev => [...prev, contact]);
         msg.error(t('addressBook.removeFailed'));
+        return;
       }
     }
+    purgeContactFromStorage(contact);
   }, [msg, t]);
 
   return (
