@@ -389,7 +389,9 @@ router.get('/health', async (req, res) => {
   }
 });
 
-router.get('/health/live', (req, res) => {
+// `/api/health` is the browser connectivity heartbeat. It shares the cheap
+// liveness handler because every open client polls it every 15 seconds.
+router.get(['/health/live', '/api/health'], (req, res) => {
   // Liveness probe - checks if the application is running
   res.status(200).json({
     status: 'alive',

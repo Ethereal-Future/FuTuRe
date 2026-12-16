@@ -36,7 +36,7 @@ describe('Issue #540: useWebSocket reconnection with exponential backoff', () =>
     MockWebSocket.instances = [];
     vi.useFakeTimers();
     global.WebSocket = MockWebSocket;
-    global.window = { location: { hostname: 'localhost' } };
+    vi.spyOn(Math, 'random').mockReturnValue(0); // no backoff jitter
   });
 
   afterEach(() => {

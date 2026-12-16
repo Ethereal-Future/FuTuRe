@@ -1,5 +1,5 @@
-import { render, screen, fireEvent } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent, act, cleanup } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
 
 // Suppress React's console.error for expected thrown errors in tests
@@ -80,5 +80,95 @@ describe('ErrorBoundary', () => {
       </ErrorBoundary>
     );
     expect(screen.getByText(/Custom: Test explosion/i)).toBeInTheDocument();
+  });
+});
+
+describe('ErrorBoundary route reset (#1705)', () => {
+  // Like App, reads the current pathname when rendered.
+  function Routes() {
+    const { pathname } = window.location;
+    return <Bomb shouldThrow={pathname.startsWith('/broken')} />;
+  }
+
+  const navigate = (url, method = 'pushState') =>
+    act(() => window.history[method](null, '', url));
+
+  const renderAt = (url) => {
+    window.history.replaceState(null, '', url);
+    return render(
+      <ErrorBoundary>
+        <Routes />
+      </ErrorBoundary>
+    );
+  };
+
+  afterEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+
+  it.each(['pushState', 'replaceState'])('clears the error on %s navigation', (method) => {
+    renderAt('/broken');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    navigate('/history', method);
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByText('Safe content')).toBeInTheDocument();
+  });
+
+  it('clears the error on back navigation', async () => {
+    renderAt('/');
+    window.history.pushState(null, '', '/broken');
+    cleanup();
+    render(
+      <ErrorBoundary>
+        <Routes />
+      </ErrorBoundary>
+    );
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    window.history.back();
+
+    expect(await screen.findByText('Safe content')).toBeInTheDocument();
+  });
+
+  it('still catches an error thrown by the new route', () => {
+    const { rerender } = renderAt('/broken');
+    navigate('/history');
+    expect(screen.getByText('Safe content')).toBeInTheDocument();
+
+    navigate('/broken-too');
+    rerender(
+      <ErrorBoundary>
+        <Routes />
+      </ErrorBoundary>
+    );
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+  });
+
+  it('shows the error again when the next route throws too', () => {
+    renderAt('/broken');
+    navigate('/broken-too');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+  });
+
+  it('keeps the error when only the query or hash changes', () => {
+    const onRender = vi.fn();
+    function CountingBomb() {
+      onRender();
+      throw new Error('Test explosion');
+    }
+    window.history.replaceState(null, '', '/broken');
+    render(
+      <ErrorBoundary>
+        <CountingBomb />
+      </ErrorBoundary>
+    );
+    const rendersBefore = onRender.mock.calls.length;
+
+    navigate('/broken?tab=2#details');
+
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(onRender).toHaveBeenCalledTimes(rendersBefore);
   });
 });

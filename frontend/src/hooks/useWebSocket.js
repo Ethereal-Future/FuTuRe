@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
+import { logError } from '../utils/errorLogger';
 
 const WS_BASE = `ws://${window.location.hostname}:3001`;
 const BACKOFF_BASE_MS = 1000;
 const BACKOFF_MAX_MS = 30000;
+// Shorten each delay by up to 20% so clients dropped together by a server
+// restart don't all reconnect at once.
+const BACKOFF_JITTER = 0.2;
 const MAX_RECONNECT = 10;
 // Application-level heartbeat: detects sockets silently dropped during device
 // sleep / NAT timeouts, where readyState stays OPEN and onclose never fires.
@@ -42,7 +46,8 @@ export function useWebSocket(publicKey, onMessage) {
       setStatus('failed');
       return;
     }
-    const delay = Math.min(BACKOFF_BASE_MS * Math.pow(2, attempts.current), BACKOFF_MAX_MS);
+    const backoff = Math.min(BACKOFF_BASE_MS * Math.pow(2, attempts.current), BACKOFF_MAX_MS);
+    const delay = backoff * (1 - BACKOFF_JITTER * Math.random());
     attempts.current++;
     setStatus('reconnecting');
     reconnectTimer.current = setTimeout(() => {
@@ -84,7 +89,15 @@ export function useWebSocket(publicKey, onMessage) {
     clearTimeout(reconnectTimer.current);
     reconnectTimer.current = null;
 
-    const socket = new WebSocket(buildWsUrl());
+    let socket;
+    try {
+      socket = new WebSocket(buildWsUrl());
+    } catch (err) {
+      // The constructor throws synchronously, e.g. ws:// blocked on an https page.
+      logError(err, { source: 'websocket', phase: 'connect' });
+      scheduleReconnect();
+      return;
+    }
     ws.current = socket;
 
     socket.onopen = () => {
@@ -111,15 +124,31 @@ export function useWebSocket(publicKey, onMessage) {
       } catch (_) { /* ignore parse errors */ }
     };
 
-    socket.onclose = () => {
+    socket.onclose = (event) => {
+      if (event?.wasClean === false) {
+        logError(new Error('WebSocket closed unexpectedly'), {
+          source: 'websocket',
+          phase: 'close',
+          code: event.code,
+        });
+      }
       stopHeartbeat();
       if (ws.current === socket) ws.current = null;
       setStatus('disconnected');
       scheduleReconnect();
     };
 
-    socket.onerror = () => socket.close();
-  }, [publicKey, sendPing, stopHeartbeat, scheduleReconnect]);
+    // Browser error events carry no detail. Don't log the event itself: its
+    // target URL contains the access token.
+    socket.onerror = () => {
+      logError(new Error('WebSocket connection error'), {
+        source: 'websocket',
+        phase: 'error',
+        attempt: attempts.current,
+      });
+      dropSocket(socket);
+    };
+  }, [publicKey, sendPing, dropSocket, stopHeartbeat, scheduleReconnect]);
 
   connectRef.current = connect;
 
