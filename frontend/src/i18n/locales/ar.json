@@ -48,7 +48,6 @@
     "clearConfirm": "مسح نموذج الدفع؟",
     "sent": "تم إرسال الدفعة! الرمز: {{hash}}",
     "queued": "أنت غير متصل. تم وضع الدفعة في قائمة الانتظار وستتم المزامنة تلقائياً.",
-    "largeWarning": "⚠️ يرجى مراجعة وتأكيد تحذير المعاملة الكبيرة أدناه."
     "largeWarning": "⚠️ يرجى مراجعة وتأكيد تحذير المعاملة الكبيرة أدناه.",
     "kycRequired": "المعاملات الكبيرة التي تتجاوز {{limit}} XLM تستلزم موافقة KYC."
   },
@@ -278,6 +277,13 @@
     "close": "Close settings",
     "darkMode": "Dark mode",
     "toggleDarkMode": "Toggle dark mode"
+  },
+  "kycBadge": {
+    "none": "لم يتم التقديم",
+    "pending": "قيد الانتظار",
+    "underReview": "قيد المراجعة",
+    "approved": "تمت الموافقة",
+    "rejected": "مرفوض"
   },
   "bumpSequence": {
     "title": "⚠️ Bump Sequence Number",

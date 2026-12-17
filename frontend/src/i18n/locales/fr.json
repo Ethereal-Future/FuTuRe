@@ -225,6 +225,13 @@
     "darkMode": "Dark mode",
     "toggleDarkMode": "Toggle dark mode"
   },
+  "kycBadge": {
+    "none": "Non soumis",
+    "pending": "En attente",
+    "underReview": "En cours d'examen",
+    "approved": "Approuvé",
+    "rejected": "Rejeté"
+  },
   "bumpSequence": {
     "title": "⚠️ Bump Sequence Number",
     "description": "Use this to resolve stuck transactions due to sequence number mismatches. Only experienced users should use this feature.",

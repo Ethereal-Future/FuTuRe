@@ -100,6 +100,25 @@ describe('formatBalance', () => {
   it('formats zero', () => expect(formatBalance(0)).toBe('0'));
   it('formats string number', () => expect(formatBalance('9999.99')).toBe('9,999.99'));
 
+  // negative amounts that round to zero must not keep their sign (#1708)
+  it.each([
+    [-0, undefined, '0'],
+    ['-0', undefined, '0'],
+    ['-0.0000000', undefined, '0'],
+    [-0.00000001, undefined, '0'],
+    [-0.0000001, 2, '0'],
+    ['-0.0049', 2, '0'],
+  ])('formats %s at %s decimals without a minus sign', (value, decimals, expected) =>
+    expect(formatBalance(value, decimals, 'en-US')).toBe(expected),
+  );
+  it('normalizes negative zero in other locales', () =>
+    expect(formatBalance(-0.0000001, 2, 'ar-EG')).toBe(formatBalance(0, 2, 'ar-EG')));
+  it('keeps the sign for negative amounts at or above the display precision', () => {
+    expect(formatBalance(-0.0000001, 7, 'en-US')).toBe('-0.0000001');
+    expect(formatBalance(-0.01, 2, 'en-US')).toBe('-0.01');
+    expect(formatBalance(-1234.5, 2, 'en-US')).toBe('-1,234.5');
+  });
+
   // custom decimals
   it('respects custom decimals parameter', () =>
     expect(formatBalance(1.123456789, 2)).toBe('1.12'));

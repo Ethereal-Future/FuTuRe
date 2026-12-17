@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import apiClient from '../api/client.js';
 import { CopyButton } from './CopyButton';
 import { AddressBook } from './AddressBook';
+import { KycStateBadge } from './KycStateBadge';
 import { WebhookManager } from './WebhookManager';
 import { BackupSettings } from './BackupSettings';
 import { ComplianceDashboard } from './ComplianceDashboard';
@@ -260,44 +261,22 @@ export function AccountSettings({ publicKey, onClose }) {
 
             <div style={{ marginBottom: 16 }}>
               <p style={{ fontWeight: 600, marginBottom: 4 }}>{t('accountSettings.kycStatus')}</p>
-              {settings.kycStatus ? (
-                <p style={{ margin: 0 }}>
+              <p style={{ margin: 0 }}>
+                <KycStateBadge status={settings.kycStatus} />
+                {settings.kycStatus && settings.kycSubmittedAt && (
                   <span
                     style={{
-                      background:
-                        settings.kycStatus === 'APPROVED'
-                          ? '#22c55e'
-                          : settings.kycStatus === 'REJECTED'
-                            ? '#ef4444'
-                            : '#f59e0b',
-                      color: '#fff',
-                      borderRadius: 4,
-                      padding: '2px 8px',
+                      marginLeft: 8,
                       fontSize: '0.8rem',
-                      fontWeight: 600,
+                      color: 'var(--text-muted, #64748b)',
                     }}
                   >
-                    {settings.kycStatus}
+                    {t('accountSettings.kycSubmitted', {
+                      date: new Date(settings.kycSubmittedAt).toLocaleDateString(),
+                    })}
                   </span>
-                  {settings.kycSubmittedAt && (
-                    <span
-                      style={{
-                        marginLeft: 8,
-                        fontSize: '0.8rem',
-                        color: 'var(--text-muted, #64748b)',
-                      }}
-                    >
-                      {t('accountSettings.kycSubmitted', {
-                        date: new Date(settings.kycSubmittedAt).toLocaleDateString(),
-                      })}
-                    </span>
-                  )}
-                </p>
-              ) : (
-                <p style={{ margin: 0, color: 'var(--text-muted, #64748b)', fontSize: '0.9rem' }}>
-                  {t('accountSettings.kycNone')}
-                </p>
-              )}
+                )}
+              </p>
             </div>
 
             <div style={{ marginBottom: 16 }}>

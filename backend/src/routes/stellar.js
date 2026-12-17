@@ -172,6 +172,46 @@ router.get(
 
 /**
  * @swagger
+ * /api/stellar/account/{publicKey}/sequence:
+ *   get:
+ *     summary: Get the live account sequence number
+ *     description: Always read from Horizon, never cached, so clients can detect sequence drift.
+ *     tags: [Stellar]
+ *     parameters:
+ *       - in: path
+ *         name: publicKey
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Current sequence number
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 sequence: { type: string }
+ *       500:
+ *         $ref: '#/components/responses/InternalServerError'
+ */
+router.get(
+  '/account/:publicKey/sequence',
+  rules.publicKeyParam,
+  validate,
+  async (req, res) => {
+    try {
+      const account = await StellarService.getHorizonServer().loadAccount(req.params.publicKey);
+      res.set('Cache-Control', 'no-store');
+      res.json({ sequence: account.sequenceNumber() });
+    } catch (error) {
+      logError(req, error, { publicKey: req.params.publicKey });
+      res.status(500).json({ error: 'Failed to retrieve account sequence' });
+    }
+  },
+);
+
+/**
+ * @swagger
  * /api/stellar/payment/send:
  *   post:
  *     summary: Send a payment
