@@ -2,6 +2,16 @@ import { useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button, textarea, input:not([type="hidden"]), select, [tabindex]';
+
+/** Tabbable elements inside `panel`, queried fresh so dynamic content is included. */
+function getFocusableElements(panel) {
+  return [...panel.querySelectorAll(FOCUSABLE_SELECTOR)].filter(
+    (el) => el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[hidden], [inert]'),
+  );
+}
+
 /**
  * SlideOver — panel that slides in from the right for master-detail views,
  * without navigating away from (and losing scroll position in) the list
@@ -45,17 +55,27 @@ export function SlideOver({ open, onClose, title, children }) {
       }
       if (e.key !== 'Tab') return;
 
-      const focusable = panelRef.current?.querySelectorAll(
-        'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])'
-      );
-      if (!focusable?.length) return;
+      const panel = panelRef.current;
+      if (!panel) return;
+
+      const focusable = getFocusableElements(panel);
+      if (!focusable.length) {
+        e.preventDefault();
+        panel.focus();
+        return;
+      }
+
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      const isOutside = !panel.contains(active);
 
-      if (e.shiftKey && document.activeElement === first) {
+      // The panel itself holds focus right after opening, so Shift+Tab from it
+      // has to wrap too or focus lands on the page behind the overlay.
+      if (e.shiftKey && (active === first || active === panel || isOutside)) {
         e.preventDefault();
         last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
+      } else if (!e.shiftKey && (active === last || isOutside)) {
         e.preventDefault();
         first.focus();
       }

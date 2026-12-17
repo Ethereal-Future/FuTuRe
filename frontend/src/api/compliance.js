@@ -17,6 +17,17 @@ export async function submitKyc(payload) {
 }
 
 /**
+ * Upload a KYC identity document (PDF, JPEG or PNG) as multipart form data.
+ * Callers must validate the file first; see utils/validateDocumentFile.js.
+ */
+export async function uploadKycDocument(file) {
+  const formData = new FormData();
+  formData.append('document', file);
+  const response = await apiClient.post('/api/compliance/kyc/documents', formData);
+  return response.data;
+}
+
+/**
  * Fetch AML alerts with paging.
  */
 export async function getAmlAlerts(page = 1, limit = 20) {

@@ -2,7 +2,7 @@
  * Tests for #532 — lang attribute and locale-aware page title updates.
  */
 
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { I18nextProvider } from 'react-i18next';
 import i18n from '../src/i18n';
@@ -43,5 +43,29 @@ describe('LanguageSelector — lang attribute', () => {
     fireEvent.change(select, { target: { value: 'en' } });
     await i18n.changeLanguage('en');
     expect(document.documentElement.dir).toBe('ltr');
+  });
+
+  it.each(['ar', 'he'])('toggles html[dir] for %s and restores ltr (#1712)', async (rtl) => {
+    renderWithI18n(<LanguageSelector />);
+    const select = screen.getByRole('combobox');
+
+    fireEvent.change(select, { target: { value: rtl } });
+    await waitFor(() => expect(document.documentElement.dir).toBe('rtl'));
+    expect(document.documentElement.lang).toBe(rtl);
+
+    fireEvent.change(select, { target: { value: 'es' } });
+    await waitFor(() => expect(document.documentElement.dir).toBe('ltr'));
+    expect(document.documentElement.lang).toBe('es');
+  });
+
+  it('applies the active locale direction on initial mount (#1712)', async () => {
+    await i18n.changeLanguage('he');
+    document.documentElement.dir = 'ltr';
+    document.documentElement.lang = 'en';
+
+    renderWithI18n(<LanguageSelector />);
+
+    expect(document.documentElement.dir).toBe('rtl');
+    expect(document.documentElement.lang).toBe('he');
   });
 });
