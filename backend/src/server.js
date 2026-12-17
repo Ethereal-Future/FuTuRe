@@ -36,7 +36,7 @@ import mobileRoutes from './routes/mobile.js';
 import webhookRoutes from './routes/webhooks.js';
 import metricsRoutes from './routes/metrics.js';
 import transactionRoutes from './routes/transactions.js';
-import notificationRoutes from './routes/notifications.js';
+import notificationRoutes, { sesSnsHandler } from './routes/notifications.js';
 import complianceRoutes from './routes/compliance.js';
 import pathPaymentRoutes from './routes/pathPayment.js';
 import analyticsRoutes from './routes/analytics.js';
@@ -143,6 +143,13 @@ app.use(express.urlencoded({ extended: false, limit: '10mb' }));
 app.use(cookieParser());
 app.use(requestIdMiddleware);
 app.use(requestLogger);
+
+// AWS SNS SES bounce/complaint notifications (server-to-server text/plain webhook)
+app.post(
+  '/api/v1/notifications/ses/sns',
+  express.text({ type: ['text/plain', 'application/json'], limit: '100kb' }),
+  sesSnsHandler,
+);
 
 // CSRF protection
 app.use(validateOriginMiddleware);
