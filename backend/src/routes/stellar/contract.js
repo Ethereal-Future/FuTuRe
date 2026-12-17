@@ -5,6 +5,7 @@ import { validate } from '../../middleware/validate.js';
 import { getConfig } from '../../config/env.js';
 import logger from '../../config/logger.js';
 import { createCircuitBreaker } from '../../services/circuitBreaker.js';
+import { queryContractEvents } from '../../services/sorobanIndex/index.js';
 
 const router = express.Router();
 
@@ -511,5 +512,316 @@ router.post(
     }
   },
 );
+
+// ── Historical Soroban contract events (indexer-backed) ──────────────────────
+// Backed by the streaming Soroban event indexer (services/sorobanIndex).
+// See issue #1737 / ISSOE-363.
+
+const DEFAULT_EVENTS_LIMIT = 50;
+const MAX_EVENTS_LIMIT = 200;
+
+/**
+ * Parse and validate event query filters from a plain object (query string or
+ * GraphQL arguments). Returns `{ filters }` on success or `{ error }` on
+ * validation failure.
+ * @param {Record<string, unknown>} input
+ */
+function parseEventFilters(input = {}) {
+  const filters = {};
+
+  const contractId = input.contractId;
+  if (contractId !== undefined && contractId !== null && contractId !== '') {
+    if (typeof contractId !== 'string' || !contractId.trim()) {
+      return { error: 'contractId must be a non-empty string' };
+    }
+    const trimmed = contractId.trim();
+    if (!StellarSDK.StrKey.isValidContract(trimmed)) {
+      return { error: 'contractId must be a valid Soroban contract address (C…)' };
+    }
+    filters.contractId = trimmed;
+  }
+
+  for (const key of ['fromLedger', 'toLedger']) {
+    const raw = input[key];
+    if (raw === undefined || raw === null || raw === '') continue;
+    const num = Number(raw);
+    if (!Number.isInteger(num) || num < 0) {
+      return { error: `${key} must be a non-negative integer` };
+    }
+    filters[key] = num;
+  }
+
+  if (
+    filters.fromLedger !== undefined &&
+    filters.toLedger !== undefined &&
+    filters.fromLedger > filters.toLedger
+  ) {
+    return { error: 'fromLedger must be less than or equal to toLedger' };
+  }
+
+  const topic = input.topic;
+  if (topic !== undefined && topic !== null && topic !== '') {
+    if (typeof topic !== 'string' || !topic.trim()) {
+      return { error: 'topic must be a non-empty string' };
+    }
+    filters.topic = topic.trim();
+  }
+
+  const limitRaw = input.limit;
+  if (limitRaw !== undefined && limitRaw !== null && limitRaw !== '') {
+    const limit = Number(limitRaw);
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_EVENTS_LIMIT) {
+      return { error: `limit must be an integer between 1 and ${MAX_EVENTS_LIMIT}` };
+    }
+    filters.limit = limit;
+  } else {
+    filters.limit = DEFAULT_EVENTS_LIMIT;
+  }
+
+  const cursor = input.cursor;
+  if (cursor !== undefined && cursor !== null && cursor !== '') {
+    if (typeof cursor !== 'string' || !cursor.trim()) {
+      return { error: 'cursor must be a non-empty string' };
+    }
+    filters.cursor = cursor.trim();
+  }
+
+  return { filters };
+}
+
+/**
+ * Execute an indexer query and shape the HTTP/GraphQL response payload.
+ * @param {Record<string, unknown>} input
+ */
+async function fetchEventsPayload(input) {
+  const { filters, error } = parseEventFilters(input);
+  if (error) {
+    return { status: 400, body: { error } };
+  }
+
+  try {
+    const result = await queryContractEvents(filters);
+    const events = Array.isArray(result?.events) ? result.events : [];
+    const nextCursor = result?.nextCursor ?? result?.cursor ?? null;
+    const hasMore = result?.hasMore ?? Boolean(nextCursor);
+
+    return {
+      status: 200,
+      body: {
+        events,
+        pagination: {
+          limit: filters.limit,
+          count: events.length,
+          nextCursor,
+          hasMore,
+        },
+      },
+    };
+  } catch (err) {
+    logger.error('soroban.events.query.failed', {
+      error: err?.message,
+      filters,
+    });
+    return {
+      status: 503,
+      body: { error: 'Failed to query historical Soroban contract events' },
+    };
+  }
+}
+
+/**
+ * @swagger
+ * /api/stellar/contract/events:
+ *   get:
+ *     summary: Query historical Soroban contract events across contracts
+ *     tags: [SorobanContract]
+ *     parameters:
+ *       - in: query
+ *         name: contractId
+ *         schema: { type: string }
+ *       - in: query
+ *         name: fromLedger
+ *         schema: { type: integer }
+ *       - in: query
+ *         name: toLedger
+ *         schema: { type: integer }
+ *       - in: query
+ *         name: topic
+ *         schema: { type: string }
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, default: 50, maximum: 200 }
+ *       - in: query
+ *         name: cursor
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Normalized decoded events with pagination metadata
+ *       400:
+ *         description: Invalid query parameters
+ *       503:
+ *         description: Event indexer unavailable
+ */
+router.get('/events', async (req, res) => {
+  const { status, body } = await fetchEventsPayload(req.query);
+  res.status(status).json(body);
+});
+
+/**
+ * @swagger
+ * /api/stellar/contract/{contractId}/events:
+ *   get:
+ *     summary: Query historical events for a single Soroban contract
+ *     tags: [SorobanContract]
+ *     parameters:
+ *       - in: path
+ *         name: contractId
+ *         required: true
+ *         schema: { type: string }
+ *       - in: query
+ *         name: fromLedger
+ *         schema: { type: integer }
+ *       - in: query
+ *         name: toLedger
+ *         schema: { type: integer }
+ *       - in: query
+ *         name: topic
+ *         schema: { type: string }
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, default: 50, maximum: 200 }
+ *       - in: query
+ *         name: cursor
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Normalized decoded events with pagination metadata
+ *       400:
+ *         description: Invalid contractId or query parameters
+ *       503:
+ *         description: Event indexer unavailable
+ */
+router.get('/:contractId/events', async (req, res) => {
+  const { status, body } = await fetchEventsPayload({
+    ...req.query,
+    contractId: req.params.contractId,
+  });
+  res.status(status).json(body);
+});
+
+// ── POST /graphql ────────────────────────────────────────────────────────────
+// Lightweight GraphQL-style resolver exposing historical contract events.
+// Accepts either a `query` string (parsed for the contractEvents field and
+// its arguments) or a structured `{ field, args }` body.
+
+const GRAPHQL_EVENT_FIELDS = new Set(['contractEvents', 'contractEvent']);
+
+/**
+ * Extract the argument list for the contractEvents field from a GraphQL
+ * query string, e.g. `contractEvents(contractId: "C…", limit: 10)`.
+ * @param {string} query
+ * @returns {Record<string, string> | null}
+ */
+function parseGraphQLArgs(query) {
+  const match = query.match(/contractEvents\s*(?:\(([^)]*)\))?/);
+  if (!match) return null;
+  const argString = match[1] ?? '';
+  const args = {};
+  const argRegex = /(\w+)\s*:\s*("(?:[^"\\]|\\.)*"|-?\d+|true|false|null)/g;
+  let m;
+  while ((m = argRegex.exec(argString)) !== null) {
+    const [, key, rawValue] = m;
+    if (rawValue.startsWith('"')) {
+      args[key] = JSON.parse(rawValue);
+    } else if (rawValue === 'true' || rawValue === 'false') {
+      args[key] = rawValue === 'true';
+    } else if (rawValue === 'null') {
+      args[key] = null;
+    } else {
+      args[key] = Number(rawValue);
+    }
+  }
+  return args;
+}
+
+/**
+ * @swagger
+ * /api/stellar/contract/graphql:
+ *   post:
+ *     summary: GraphQL endpoint for historical Soroban contract events
+ *     description: |
+ *       Supports `contractEvents(contractId, fromLedger, toLedger, topic,
+ *       limit, cursor)` queries. Accepts either a GraphQL `query` string or a
+ *       structured `{ field: "contractEvents", args: {...} }` body.
+ *     tags: [SorobanContract]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               query:
+ *                 type: string
+ *                 example: '{ contractEvents(contractId: "C…", limit: 10) { events { ledger topic } } }'
+ *               field:
+ *                 type: string
+ *               args:
+ *                 type: object
+ *     responses:
+ *       200:
+ *         description: GraphQL response envelope
+ *       400:
+ *         description: Invalid GraphQL request
+ */
+router.post('/graphql', async (req, res) => {
+  const { query, field, args } = req.body ?? {};
+
+  let resolvedField = field;
+  let resolvedArgs = args;
+
+  if (typeof query === 'string' && query.trim()) {
+    const parsedArgs = parseGraphQLArgs(query);
+    if (parsedArgs === null) {
+      return res.status(400).json({
+        errors: [{ message: 'Unsupported query: expected a contractEvents field' }],
+      });
+    }
+    resolvedField = 'contractEvents';
+    resolvedArgs = parsedArgs;
+  } else if (typeof field === 'string') {
+    if (!GRAPHQL_EVENT_FIELDS.has(field)) {
+      return res.status(400).json({
+        errors: [{ message: `Unsupported field: ${field}` }],
+      });
+    }
+    if (resolvedArgs !== undefined && (typeof resolvedArgs !== 'object' || resolvedArgs === null)) {
+      return res.status(400).json({
+        errors: [{ message: 'args must be an object' }],
+      });
+    }
+  } else {
+    return res.status(400).json({
+      errors: [{ message: 'Provide either a `query` string or a `field` with `args`' }],
+    });
+  }
+
+  const { status, body } = await fetchEventsPayload(resolvedArgs ?? {});
+  if (status !== 200) {
+    return res.status(status).json({
+      data: { contractEvents: null },
+      errors: [{ message: body.error }],
+    });
+  }
+
+  res.json({
+    data: {
+      contractEvents: {
+        events: body.events,
+        pagination: body.pagination,
+      },
+    },
+  });
+});
 
 export default router;

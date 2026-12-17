@@ -1,6 +1,43 @@
-import apiClient from './client.js';
+import apiClient, { isOfflineOrNetworkError } from './client.js';
+import {
+  enqueuePaymentIntent,
+  registerBackgroundSync,
+} from '../pwa/paymentQueue.js';
 
 /** @typedef {{ publicKey: string, secretKey: string }} AccountPayload */
+
+/**
+ * Attempts to submit a payment intent. When the device is offline or the
+ * request fails due to a network error, the intent is persisted to the
+ * offline queue (IndexedDB) and a `{ queued: true, intentId }` result is
+ * returned instead of throwing.
+ *
+ * @param {string} endpoint
+ * @param {object} payload
+ * @param {object} options
+ * @param {string} [intentType]
+ */
+async function submitOrQueuePayment(endpoint, payload, options = {}, intentType = 'payment') {
+  const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  if (offline) {
+    const intentId = await enqueuePaymentIntent({ type: intentType, endpoint, payload });
+    registerBackgroundSync();
+    return { queued: true, intentId };
+  }
+
+  try {
+    const response = await apiClient.post(endpoint, payload, options);
+    return response.data;
+  } catch (error) {
+    if (isOfflineOrNetworkError(error)) {
+      const intentId = await enqueuePaymentIntent({ type: intentType, endpoint, payload });
+      registerBackgroundSync();
+      return { queued: true, intentId };
+    }
+    throw error;
+  }
+}
 
 export async function createAccount(options = {}) {
   const response = await apiClient.post('/api/stellar/account/create', null, options);
@@ -32,8 +69,7 @@ export async function updateAccountLabel(publicKey, accountLabel, options = {}) 
 }
 
 export async function sendPayment(payload, options = {}) {
-  const response = await apiClient.post('/api/stellar/payment/send', payload, options);
-  return response.data;
+  return submitOrQueuePayment('/api/stellar/payment/send', payload, options, 'send-payment');
 }
 
 export async function getNetworkStatus(options = {}) {
@@ -148,8 +184,7 @@ export async function getWebhookManagerAccountData(accountId, options = {}) {
 }
 
 export async function createStreamPayment(payload, options = {}) {
-  const response = await apiClient.post('/api/streaming', payload, options);
-  return response.data;
+  return submitOrQueuePayment('/api/streaming', payload, options, 'stream-payment');
 }
 
 export async function getStreamPayments(publicKey, options = {}) {
@@ -237,8 +272,12 @@ export async function signMultisigTransaction(payload, options = {}) {
 }
 
 export async function submitMultisigTransaction(payload, options = {}) {
-  const response = await apiClient.post('/api/v1/multisig/transaction/submit', payload, options);
-  return response.data;
+  return submitOrQueuePayment(
+    '/api/v1/multisig/transaction/submit',
+    payload,
+    options,
+    'multisig-transaction',
+  );
 }
 
 export async function createAccountMerge(payload, options = {}) {
@@ -270,8 +309,7 @@ export async function createTrustline(sourceSecret, assetCode, options = {}) {
 }
 
 export async function batchPayment(payload, options = {}) {
-  const response = await apiClient.post('/api/stellar/batch-payment', payload, options);
-  return response.data;
+  return submitOrQueuePayment('/api/stellar/batch-payment', payload, options, 'batch-payment');
 }
 
 export async function buildMultiOpTransaction(payload, options = {}) {
@@ -280,8 +318,12 @@ export async function buildMultiOpTransaction(payload, options = {}) {
 }
 
 export async function submitMultiOpTransaction(payload, options = {}) {
-  const response = await apiClient.post('/api/stellar/transaction/multi-op/submit', payload, options);
-  return response.data;
+  return submitOrQueuePayment(
+    '/api/stellar/transaction/multi-op/submit',
+    payload,
+    options,
+    'multi-op-transaction',
+  );
 }
 
 export async function sep24Authenticate(payload, options = {}) {
@@ -314,6 +356,9 @@ export async function manageData(publicKey, payload, options = {}) {
     payload,
     options
   );
+  return response.data;
+}
+
 export async function getClaimableBalances(publicKey, options = {}) {
   const response = await apiClient.get(`/api/stellar/account/${publicKey}/claimable-balances`, options);
   return response.data;
@@ -325,8 +370,12 @@ export async function createClaimableBalance(payload, options = {}) {
 }
 
 export async function claimClaimableBalance(payload, options = {}) {
-  const response = await apiClient.post('/api/stellar/claimable-balance/claim', payload, options);
-  return response.data;
+  return submitOrQueuePayment(
+    '/api/stellar/claimable-balance/claim',
+    payload,
+    options,
+    'claimable-balance-claim',
+  );
 }
 
 export async function createSponsoredAccount(payload, options = {}) {
@@ -340,6 +389,5 @@ export async function createSponsoredTrustline(payload, options = {}) {
 }
 
 export async function bumpSequence(payload, options = {}) {
-  const response = await apiClient.post('/api/stellar/account/bump-sequence', payload, options);
-  return response.data;
+  return submitOrQueuePayment('/api/stellar/account/bump-sequence', payload, options, 'bump-sequence');
 }

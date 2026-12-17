@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import apiClient from '../api/client.js';
 import { AmountInput } from './AmountInput.jsx';
 import { StatusMessage } from './StatusMessage.jsx';
+import { DEXDepthChart } from './DEXDepthChart.jsx';
 import { formatAssetAmount } from '../utils/formatAmount';
 import { getFriendlyError } from '../utils/errorMessages';
 import { signTransaction } from '../wallet/signing.js';
@@ -65,6 +66,8 @@ export function DEXOfferManagement({ accountId, onSuccess }) {
   const [submitting, setSubmitting] = useState(false);
   // { [offerId]: { status: CANCEL_STATUS.*, error?: string } }
   const [cancelState, setCancelState] = useState({});
+  // Trading pair used by the real-time depth chart (selling/buying assets).
+  const [depthPair, setDepthPair] = useState({ selling: 'XLM', buying: 'USD' });
 
   const fetchOffers = async ({ silent = false } = {}) => {
     if (!silent) {
@@ -340,6 +343,43 @@ export function DEXOfferManagement({ accountId, onSuccess }) {
 
       {mode === 'view' ? (
         <>
+          <div style={{ marginBottom: 16 }}>
+            <label htmlFor="depth-pair-selling">Depth Chart Pair:</label>
+            <select
+              id="depth-pair-selling"
+              aria-label="Depth chart selling asset"
+              value={depthPair.selling}
+              onChange={(e) =>
+                setDepthPair((prev) => ({ ...prev, selling: e.target.value }))
+              }
+              style={{ marginLeft: 10, padding: 8 }}
+            >
+              {(assets.length ? assets : [{ code: 'XLM' }, { code: 'USD' }]).map((asset) => (
+                <option key={`sell-${asset.code}`} value={asset.code}>
+                  {asset.code}
+                </option>
+              ))}
+            </select>
+            <span style={{ margin: '0 8px' }}>/</span>
+            <select
+              id="depth-pair-buying"
+              aria-label="Depth chart buying asset"
+              value={depthPair.buying}
+              onChange={(e) =>
+                setDepthPair((prev) => ({ ...prev, buying: e.target.value }))
+              }
+              style={{ padding: 8 }}
+            >
+              {(assets.length ? assets : [{ code: 'XLM' }, { code: 'USD' }]).map((asset) => (
+                <option key={`buy-${asset.code}`} value={asset.code}>
+                  {asset.code}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <DEXDepthChart pair={depthPair} />
+
           {offers.length === 0 ? (
             <p style={{ color: '#888' }}>No open offers yet.</p>
           ) : (

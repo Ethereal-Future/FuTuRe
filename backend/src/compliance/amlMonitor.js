@@ -13,6 +13,9 @@ import {
 const amlLogger = logger.child({ component: 'aml' });
 const WINDOW_MS = THRESHOLDS.WINDOW_MS;
 
+// AML risk score above which a transaction is automatically paused for compliance review.
+const HIGH_RISK_PAUSE_THRESHOLD = 80;
+
 // Durable Dead Letter Queue for AML alerts that fail to persist to the database.
 // BSA/AML regulations require complete, durable retention of all monitoring alerts.
 const ALERT_DLQ_KEY = 'compliance:dlq:alerts';
@@ -37,7 +40,7 @@ const ALL_RULES = [
 
 class AMLMonitor {
   // Synchronous pre-submission screening that can block payments
-  async screenTransactionPreSubmission(tx, history = []) {
+  async screenTransactionPreSubmission(tx, history = [], graphContext = {}) {
     const alerts = [];
 
     // Only check pre-submission rules
@@ -48,18 +51,145 @@ class AMLMonitor {
       }
     }
 
-    const riskScore = await riskScorer.scoreTransaction(tx, alerts);
+    // Enhanced risk scoring: velocity, geography and 2-hop counterparty graph exposure.
+    const riskScore = await riskScorer.scoreTransaction(tx, alerts, {
+      history,
+      graphContext,
+    });
+
+    const numericScore = typeof riskScore === 'number' ? riskScore : (riskScore?.score ?? 0);
+    const highRisk = numericScore > HIGH_RISK_PAUSE_THRESHOLD;
+
+    if (highRisk) {
+      await this._pauseTransactionForHighRisk(tx, riskScore, alerts);
+    }
 
     return {
       alerts,
       riskScore,
-      flagged: alerts.length > 0,
-      blocking: alerts.some(a => a.severity === 'HIGH'),
+      flagged: alerts.length > 0 || highRisk,
+      blocking: alerts.some(a => a.severity === 'HIGH') || highRisk,
+      paused: highRisk,
+      requiresReview: highRisk,
     };
   }
 
+  // Persist a paused AML risk decision, alert compliance officers and audit the pause.
+  async _pauseTransactionForHighRisk(tx, riskScore, alerts) {
+    const numericScore = typeof riskScore === 'number' ? riskScore : (riskScore?.score ?? 0);
+    const riskLevel = riskScore?.level ?? 'HIGH';
+
+    const record = {
+      transactionId: tx.id ?? null,
+      userId: tx.senderId ?? null,
+      riskScore: numericScore,
+      riskLevel,
+      paused: true,
+      decision: 'PENDING_REVIEW',
+      alerts,
+      createdAt: new Date().toISOString(),
+    };
+
+    // Persist the paused risk decision when we have a real transaction/user.
+    if (tx.id && tx.senderId) {
+      try {
+        await prisma.aMLTransactionRisk.create({
+          data: {
+            transactionId: tx.id,
+            userId: tx.senderId,
+            riskScore: numericScore,
+            riskLevel,
+            paused: true,
+            decision: 'PENDING_REVIEW',
+          },
+        });
+      } catch (err) {
+        await this._handleAlertPersistenceFailure(
+          err,
+          {
+            ruleId: 'HIGH_RISK_PAUSE',
+            severity: 'HIGH',
+            description: `Transaction paused: AML risk score ${numericScore} exceeds ${HIGH_RISK_PAUSE_THRESHOLD}`,
+          },
+          tx,
+          riskScore
+        );
+      }
+    } else {
+      // No DB identifiers available — still retain the pause decision durably.
+      try {
+        await redis.rpush(ALERT_DLQ_KEY, JSON.stringify({
+          ...record,
+          ruleId: 'HIGH_RISK_PAUSE',
+          severity: 'HIGH',
+          description: `Transaction paused: AML risk score ${numericScore} exceeds ${HIGH_RISK_PAUSE_THRESHOLD}`,
+          failedAt: record.createdAt,
+          reason: 'MISSING_TRANSACTION_IDENTIFIERS',
+        }));
+      } catch (dlqError) {
+        amlLogger.error(
+          { err: dlqError, record },
+          'compliance.aml_high_risk.dlq_write_failed'
+        );
+      }
+    }
+
+    amlLogger.warn('Transaction paused for AML compliance review', {
+      transactionId: tx.id,
+      userId: tx.senderId,
+      riskScore: numericScore,
+      riskLevel,
+    });
+
+    await complianceAudit.log('AML_TRANSACTION_PAUSED', tx.senderId ?? tx.sourcePublicKey ?? null, {
+      transactionId: tx.id,
+      riskScore: numericScore,
+      riskLevel,
+      alerts,
+      threshold: HIGH_RISK_PAUSE_THRESHOLD,
+    });
+
+    return record;
+  }
+
+  // Compliance officer decision on a paused transaction: 'RELEASE' or 'BLOCK'.
+  async reviewRiskDecision(transactionId, decision, reviewerId = null, notes = null) {
+    const normalized = String(decision || '').toUpperCase();
+    if (!['RELEASE', 'BLOCK'].includes(normalized)) {
+      throw new Error(`Invalid AML risk decision: ${decision}`);
+    }
+
+    const paused = normalized === 'RELEASE';
+
+    const updated = await prisma.aMLTransactionRisk.updateMany({
+      where: { transactionId, paused: true },
+      data: {
+        paused,
+        decision: normalized,
+        reviewedBy: reviewerId,
+        reviewedAt: new Date(),
+        reviewNotes: notes,
+      },
+    });
+
+    amlLogger.info('AML risk decision recorded', {
+      transactionId,
+      decision: normalized,
+      reviewerId,
+      updated: updated.count,
+    });
+
+    await complianceAudit.log('AML_RISK_DECISION', reviewerId, {
+      transactionId,
+      decision: normalized,
+      notes,
+    });
+
+    return { transactionId, decision: normalized, paused, updated: updated.count };
+  }
+
   // Asynchronous post-submission screening for monitoring
-  async screenTransaction(tx, history = []) {
+  async screenTransaction(tx, history = [], graphContext = {}) {
     const alerts = [];
 
     for (const rule of ALL_RULES) {
@@ -69,7 +199,17 @@ class AMLMonitor {
       }
     }
 
-    const riskScore = await riskScorer.scoreTransaction(tx, alerts);
+    const riskScore = await riskScorer.scoreTransaction(tx, alerts, {
+      history,
+      graphContext,
+    });
+
+    const numericScore = typeof riskScore === 'number' ? riskScore : (riskScore?.score ?? 0);
+    const highRisk = numericScore > HIGH_RISK_PAUSE_THRESHOLD;
+
+    if (highRisk) {
+      await this._pauseTransactionForHighRisk(tx, riskScore, alerts);
+    }
 
     if (alerts.length > 0) {
       // Persist each alert to DB (requires a real transactionId)
@@ -96,7 +236,13 @@ class AMLMonitor {
       });
     }
 
-    return { alerts, riskScore, flagged: alerts.length > 0 };
+    return {
+      alerts,
+      riskScore,
+      flagged: alerts.length > 0 || highRisk,
+      paused: highRisk,
+      requiresReview: highRisk,
+    };
   }
 
   // Handle a failed alert persistence: log, emit metric, and durably enqueue to the DLQ.
