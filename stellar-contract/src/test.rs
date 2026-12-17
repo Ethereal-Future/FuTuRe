@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::{
+    stream_payment, Error, PredictionMarket, PredictionMarketClient, MAX_BATCH_REDEEM_SIZE,
     Error, PredictionMarket, PredictionMarketClient, MAX_BATCH_REDEEM_SIZE,
 };
 use soroban_sdk::{testutils::Address as _, Address, Env, Vec};
@@ -62,6 +63,73 @@ fn test_batch_redeem_accepts_batch_at_limit() {
     assert_eq!(result.failures.get(0).unwrap().error, Error::MarketNotFound);
 }
 
+// ── Stream payment overflow safety (#1715) ───────────────────────────────────
+
+#[test]
+fn test_stream_withdrawal_calculation_max_duration_does_not_panic() {
+    let env = Env::default();
+    let rate_per_second = u128::MAX;
+    let elapsed_seconds = u64::MAX as u128;
+    let remaining_balance = 1_000_000u128;
+
+    let unlocked = stream_payment::calculate_unlocked_amount(
+        &env,
+        rate_per_second,
+        elapsed_seconds,
+        remaining_balance,
+    );
+
+    // Overflowing product must clamp to the remaining stream balance.
+    assert_eq!(unlocked, remaining_balance);
+}
+
+#[test]
+fn test_stream_withdrawal_calculation_high_rate_clamps_to_remaining() {
+    let env = Env::default();
+    let rate_per_second = u128::MAX / 2;
+    let elapsed_seconds = 4u128;
+    let remaining_balance = 500u128;
+
+    let unlocked = stream_payment::calculate_unlocked_amount(
+        &env,
+        rate_per_second,
+        elapsed_seconds,
+        remaining_balance,
+    );
+
+    assert_eq!(unlocked, remaining_balance);
+}
+
+#[test]
+fn test_stream_withdrawal_calculation_normal_case() {
+    let env = Env::default();
+    let unlocked = stream_payment::calculate_unlocked_amount(&env, 10u128, 5u128, 1_000u128);
+    assert_eq!(unlocked, 50u128);
+}
+
+// ── Cancel stream refunds unspent tokens (#1716) ─────────────────────────────
+
+#[test]
+fn test_cancel_stream_refunds_unspent_tokens_to_sender() {
+    let (env, client) = setup();
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    let rate_per_second = 10u128;
+    let duration = 100u64;
+    let total = rate_per_second * duration as u128;
+
+    let stream_id = client.create_stream(&sender, &recipient, &rate_per_second, &duration);
+
+    // Cancel immediately: nothing has vested, so the full amount is unspent.
+    client.cancel_stream(&stream_id);
+
+    let sender_balance = client.get_token_balance(&sender);
+    assert_eq!(sender_balance, total);
+
+    // Contract token balance must match the aggregate of remaining active streams.
+    let active_total = client.get_active_stream_total();
+    assert_eq!(client.get_token_balance(&client.address), active_total);
 // ── Stream payment vesting progression (#1717) ───────────────────────────────
 
 #[test]

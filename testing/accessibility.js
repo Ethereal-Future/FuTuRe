@@ -245,6 +245,129 @@ export class AccessibilityTester {
       source: 'fallback',
     };
   }
+
+  /**
+   * Simulates the `prefers-reduced-motion: reduce` media query by mocking
+   * `window.matchMedia`, then runs the provided callback.
+   */
+  async withReducedMotion(callback) {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = (query) => ({
+      matches: query.includes('prefers-reduced-motion: reduce'),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    });
+
+    try {
+      return await callback();
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  }
+
+  /**
+   * Verifies that animations respect the `prefers-reduced-motion` media query.
+   * When reduced motion is preferred, all animation variants and tapScale
+   * results must have 0ms durations and no scale/transform transitions.
+   */
+  async checkReducedMotion(animationsModule) {
+    const issues = [];
+    const mod = animationsModule || (await import('../frontend/src/utils/animations'));
+
+    const isZeroDuration = (value) =>
+      value === 0 || value === '0ms' || value === '0s' || value === '0';
+
+    const inspectTransition = (label, transition) => {
+      if (!transition || typeof transition !== 'object') return;
+      if (transition.duration !== undefined && !isZeroDuration(transition.duration)) {
+        issues.push({
+          element: label,
+          message: `Transition duration must be 0ms under reduced motion (got ${transition.duration})`,
+        });
+      }
+      if (transition.delay !== undefined && !isZeroDuration(transition.delay)) {
+        issues.push({
+          element: label,
+          message: `Transition delay must be 0ms under reduced motion (got ${transition.delay})`,
+        });
+      }
+      if (transition.scale !== undefined && transition.scale !== 1) {
+        issues.push({
+          element: label,
+          message: `Scale transition must be disabled under reduced motion (got ${transition.scale})`,
+        });
+      }
+      if (transition.type === 'spring') {
+        issues.push({
+          element: label,
+          message: 'Spring transitions must be disabled under reduced motion',
+        });
+      }
+    };
+
+    const inspectVariant = (name, variant) => {
+      if (!variant || typeof variant !== 'object') return;
+      if (variant.scale !== undefined && variant.scale !== 1) {
+        issues.push({
+          element: name,
+          message: `Variant "${name}" must not scale under reduced motion (got ${variant.scale})`,
+        });
+      }
+      if (variant.x !== undefined && variant.x !== 0) {
+        issues.push({
+          element: name,
+          message: `Variant "${name}" must not translate on x under reduced motion (got ${variant.x})`,
+        });
+      }
+      if (variant.y !== undefined && variant.y !== 0) {
+        issues.push({
+          element: name,
+          message: `Variant "${name}" must not translate on y under reduced motion (got ${variant.y})`,
+        });
+      }
+      if (variant.rotate !== undefined && variant.rotate !== 0) {
+        issues.push({
+          element: name,
+          message: `Variant "${name}" must not rotate under reduced motion (got ${variant.rotate})`,
+        });
+      }
+      inspectTransition(name, variant.transition);
+    };
+
+    await this.withReducedMotion(() => {
+      const variants = mod.animations || mod.default || {};
+      for (const [name, variant] of Object.entries(variants)) {
+        inspectVariant(name, variant);
+      }
+
+      if (typeof mod.getTapScale === 'function') {
+        const tapScale = mod.getTapScale();
+        if (tapScale !== 1) {
+          issues.push({
+            element: 'tapScale',
+            message: `tapScale must be 1 under reduced motion (got ${tapScale})`,
+          });
+        }
+      } else if (mod.tapScale !== undefined && mod.tapScale !== 1) {
+        issues.push({
+          element: 'tapScale',
+          message: `tapScale must be 1 under reduced motion (got ${mod.tapScale})`,
+        });
+      }
+    });
+
+    return {
+      passed: issues.length === 0,
+      totalIssues: issues.length,
+      results: issues,
+      source: 'reduced-motion',
+    };
+  }
 }
 
 export const createAccessibilityTester = (options) => new AccessibilityTester(options);

@@ -1315,6 +1315,42 @@ impl PredictionMarket {
         env.storage().instance().get(&TOKEN).ok_or(Error::NotInitialized)
     }
 
+    /// Cancel an active payment stream, returning the remaining unspent
+    /// tokens to the stream's sender before deleting the stream state.
+    pub fn cancel_stream(env: Env, caller: Address, stream_id: u32) -> Result<(), Error> {
+        caller.require_auth();
+        Self::require_not_paused(&env)?;
+        let key = (symbol_short!("STREAM"), stream_id);
+        let stream: stream_payment::Stream = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::MarketNotFound)?;
+        if caller != stream.sender {
+            return Err(Error::Unauthorized);
+        }
+        let remaining_amount = stream.remaining_amount(&env);
+        // Effects: delete the stream state before the token interaction so a
+        // re-entrant call cannot observe (or cancel) the same stream twice.
+        env.storage().persistent().remove(&key);
+        // Interactions: return the exact unspent balance to the sender so the
+        // contract's token balance matches the aggregate of active streams.
+        if remaining_amount > 0 {
+            let token_client = token::Client::new(&env, &Self::token_address(&env)?);
+            token_client.transfer(
+                &env.current_contract_address(),
+                &stream.sender,
+                &remaining_amount,
+            );
+        }
+        Self::emit(
+            &env,
+            symbol_short!("canceled"),
+            (stream_id, stream.sender, remaining_amount),
+        );
+        Ok(())
+    }
+
     fn refund_cancelled(
         env: &Env,
         redeemer: &Address,

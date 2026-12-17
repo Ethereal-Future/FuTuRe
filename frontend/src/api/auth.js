@@ -58,6 +58,17 @@ export async function getMFAStatus(options = {}) {
 }
 
 /**
+ * Re-authenticates the current session by verifying the user's password.
+ * Used to gate sensitive actions (e.g. revealing a secret key) behind a
+ * fresh password challenge. Resolves with the server response, which
+ * indicates whether verification succeeded.
+ */
+export async function verifyPassword(password, options = {}) {
+  const response = await apiClient.post('/api/auth/verify-password', { password }, options);
+  return response.data;
+}
+
+/**
  * Requests a server-issued WebAuthn challenge for the given public key.
  * The challenge must be generated and tracked server-side to prevent replay.
  */

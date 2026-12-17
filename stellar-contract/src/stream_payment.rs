@@ -77,6 +77,28 @@ impl StreamPaymentContract {
         stream_id
     }
 
+    /// Compute the unlocked amount for `elapsed_seconds` at `rate_per_second`,
+    /// using checked arithmetic and clamping to `remaining` on overflow.
+    fn unlocked_amount(
+        rate_per_second: u128,
+        elapsed_seconds: u128,
+        remaining: i128,
+    ) -> i128 {
+        if remaining <= 0 {
+            return 0;
+        }
+        let remaining_u = remaining as u128;
+        let computed = rate_per_second
+            .checked_mul(elapsed_seconds)
+            .unwrap_or(remaining_u);
+        let clamped = if computed > remaining_u {
+            remaining_u
+        } else {
+            computed
+        };
+        clamped as i128
+    }
+
     /// Permissionless tick: release one interval payment if due. No user secret required.
     pub fn tick_stream(env: Env, stream_id: u64) -> i128 {
         let key = (STREAM, stream_id);
@@ -95,24 +117,54 @@ impl StreamPaymentContract {
         }
 
         let now = env.ledger().timestamp();
-        if stream.last_paid_at != 0 && now < stream.last_paid_at + stream.interval_seconds {
-            panic!("interval not elapsed");
+        if stream.last_paid_at != 0 {
+            let next_due = stream
+                .last_paid_at
+                .checked_add(stream.interval_seconds)
+                .unwrap_or(u64::MAX);
+            if now < next_due {
+                panic!("interval not elapsed");
+            }
+        }
+
+        // Elapsed time since last payment (or since creation when never paid).
+        let elapsed = now.saturating_sub(stream.last_paid_at);
+        let rate_per_second = (stream.rate_amount as u128)
+            .checked_div(stream.interval_seconds as u128)
+            .unwrap_or(0);
+        let unlocked = Self::unlocked_amount(
+            rate_per_second,
+            elapsed as u128,
+            stream.remaining,
+        );
+        let amount = if unlocked > stream.rate_amount {
+            stream.rate_amount
+        } else {
+            unlocked
+        };
+        let amount = if amount > stream.remaining {
+            stream.remaining
+        } else {
+            amount
+        };
+        if amount <= 0 {
+            panic!("nothing to release");
         }
 
         let client = token::Client::new(&env, &stream.token);
         client.transfer(
             &env.current_contract_address(),
             &stream.recipient,
-            &stream.rate_amount,
+            &amount,
         );
 
-        stream.remaining -= stream.rate_amount;
+        stream.remaining -= amount;
         stream.last_paid_at = now;
         if stream.remaining < stream.rate_amount {
             stream.active = false;
         }
         env.storage().persistent().set(&key, &stream);
-        stream.rate_amount
+        amount
     }
 
     pub fn cancel_stream(env: Env, stream_id: u64) {
