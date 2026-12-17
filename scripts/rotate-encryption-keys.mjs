@@ -42,6 +42,7 @@ const { values: args } = parseArgs({
     fields:    { type: 'string' },
     batchSize: { type: 'string', default: '100' },
     dryRun:    { type: 'boolean', default: false },
+    resume:    { type: 'boolean', default: true },
   },
 });
 
@@ -54,6 +55,48 @@ const MODEL      = args.model;
 const FIELDS     = args.fields.split(',').map((f) => f.trim());
 const BATCH_SIZE = parseInt(args.batchSize, 10);
 const DRY_RUN    = args.dryRun;
+const RESUME     = args.resume;
+
+// ── Checkpoint helpers ─────────────────────────────────────────────────────────
+
+/**
+ * Load the last committed checkpoint for this model/field/target key, if any.
+ * Returns the lastProcessedId (or null) and the checkpoint row id.
+ */
+async function loadCheckpoint(prisma, field, targetKeyVersion) {
+  const row = await prisma.keyRotationCheckpoint.findFirst({
+    where: { model: MODEL, field, targetKeyVersion },
+    orderBy: { updatedAt: 'desc' },
+  });
+  return row ?? null;
+}
+
+/**
+ * Upsert the checkpoint for this model/field/target key after a batch commits.
+ */
+async function saveCheckpoint(prisma, field, targetKeyVersion, lastProcessedId, status) {
+  const existing = await prisma.keyRotationCheckpoint.findFirst({
+    where: { model: MODEL, field, targetKeyVersion },
+    orderBy: { updatedAt: 'desc' },
+  });
+
+  if (existing) {
+    return prisma.keyRotationCheckpoint.update({
+      where: { id: existing.id },
+      data: { lastProcessedId, status, updatedAt: new Date() },
+    });
+  }
+
+  return prisma.keyRotationCheckpoint.create({
+    data: {
+      model: MODEL,
+      field,
+      targetKeyVersion,
+      lastProcessedId,
+      status,
+    },
+  });
+}
 
 // ── Main ───────────────────────────────────────────────────────────────────────
 
@@ -63,38 +106,54 @@ async function main() {
   const keyRing = getKeyRing();
   const { currentKeyId } = keyRing;
   const currentPrefix = `v${currentKeyId}:`;
+  const targetKeyVersion = String(currentKeyId);
 
   console.log(`\nKey rotation — model: ${MODEL}, fields: ${FIELDS.join(', ')}`);
-  console.log(`Current key id: ${currentKeyId}  |  dry-run: ${DRY_RUN}\n`);
+  console.log(`Current key id: ${currentKeyId}  |  dry-run: ${DRY_RUN}  |  resume: ${RESUME}\n`);
 
   const modelClient = prisma[MODEL.charAt(0).toLowerCase() + MODEL.slice(1)];
   if (!modelClient) {
     throw new Error(`Prisma model "${MODEL}" not found. Check --model spelling.`);
   }
 
-  let cursor = undefined;
   let processed = 0;
   let skipped = 0;
   let rotated = 0;
   let errors = 0;
 
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    const rows = await modelClient.findMany({
-      take: BATCH_SIZE,
-      ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
-      select: { id: true, ...Object.fromEntries(FIELDS.map((f) => [f, true])) },
-      orderBy: { id: 'asc' },
-    });
+  // Resume from the last committed checkpoint per field, if enabled.
+  const cursors = {};
+  for (const field of FIELDS) {
+    let lastId = null;
+    if (RESUME) {
+      const cp = await loadCheckpoint(prisma, field, targetKeyVersion);
+      if (cp && cp.lastProcessedId != null) {
+        lastId = cp.lastProcessedId;
+        console.log(`  Resuming field ${field} from checkpoint id=${lastId} (status=${cp.status})`);
+      }
+    }
+    cursors[field] = lastId;
+  }
 
-    if (rows.length === 0) break;
-    cursor = rows[rows.length - 1].id;
+  // Process each field independently so checkpoints are per-field and resumable.
+  for (const field of FIELDS) {
+    let cursor = cursors[field];
 
-    for (const row of rows) {
-      processed++;
-      const updates = {};
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      const rows = await modelClient.findMany({
+        take: BATCH_SIZE,
+        ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
+        select: { id: true, [field]: true },
+        orderBy: { id: 'asc' },
+      });
 
-      for (const field of FIELDS) {
+      if (rows.length === 0) break;
+
+      // Build the batch of updates up front so a single failure aborts the batch.
+      const batchUpdates = [];
+      for (const row of rows) {
+        processed++;
         const value = row[field];
         if (!value || typeof value !== 'string') continue;
         if (value.startsWith(currentPrefix)) {
@@ -103,22 +162,50 @@ async function main() {
         }
 
         try {
-          updates[field] = reencryptValue(value, keyRing);
+          const { ciphertext, keyVersion } = reencryptValue(value, keyRing);
+          batchUpdates.push({
+            id: row.id,
+            data: {
+              [field]: ciphertext,
+              [`${field}KeyVersion`]: keyVersion,
+            },
+          });
           rotated++;
         } catch (err) {
           console.error(`  ERROR row ${row.id} field ${field}: ${err.message}`);
           errors++;
+          // Abort the whole batch: roll back and leave checkpoint at last commit.
+          throw new Error(
+            `Batch aborted at row ${row.id} field ${field}: ${err.message}`
+          );
         }
       }
 
-      if (Object.keys(updates).length > 0 && !DRY_RUN) {
-        await modelClient.update({ where: { id: row.id }, data: updates });
+      const lastId = rows[rows.length - 1].id;
+
+      if (!DRY_RUN) {
+        // Apply all updates for this batch atomically, then advance the checkpoint.
+        await prisma.$transaction(async (tx) => {
+          for (const u of batchUpdates) {
+            await tx[MODEL.charAt(0).toLowerCase() + MODEL.slice(1)].update({
+              where: { id: u.id },
+              data: u.data,
+            });
+          }
+          await saveCheckpoint(tx, field, targetKeyVersion, lastId, 'in_progress');
+        });
       }
+
+      cursor = lastId;
+
+      process.stdout.write(
+        `\r  field=${field}  processed=${processed}  rotated=${rotated}  skipped=${skipped}  errors=${errors}`
+      );
     }
 
-    process.stdout.write(
-      `\r  processed=${processed}  rotated=${rotated}  skipped=${skipped}  errors=${errors}`
-    );
+    if (!DRY_RUN) {
+      await saveCheckpoint(prisma, field, targetKeyVersion, cursor, 'completed');
+    }
   }
 
   console.log('\n\nDone.');
@@ -132,6 +219,7 @@ async function main() {
 main()
   .catch((err) => {
     console.error('\nFatal:', err.message);
+    console.error('Current batch was rolled back; checkpoint left at last committed batch.');
     process.exit(1);
   })
   .finally(() => prisma.$disconnect());
