@@ -10,7 +10,296 @@
  * through the configured SMTP transport. When SMTP is not configured the
  * channel falls back to a no-op logger so local/dev environments keep
  * working without credentials.
+ *
+ * Handles AWS SES bounce and complaint notifications delivered via SNS by
+ * maintaining an automated suppression list (Redis-backed with in-memory
+ * fallback) so future sends to bounced or complained recipients are blocked.
  */
+import logger from '../../config/logger.js';
+import { redisBackend } from '../../cache/appCache.js';
+
+const SUPPRESSION_KEY_PREFIX = 'email:suppressed:';
+const TRANSIENT_BOUNCE_KEY_PREFIX = 'email:transient-bounce:';
+const SUPPRESSION_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days
+const TRANSIENT_BOUNCE_THRESHOLD = 3;
+
+const suppressedEmails = new Map();
+const transientBounceCounts = new Map();
+
+function normalizeEmail(address) {
+  if (typeof address !== 'string') return '';
+  const trimmed = address.trim().toLowerCase();
+  const bracketMatch = /<([^>\s]+)>/.exec(trimmed);
+  return (bracketMatch ? bracketMatch[1] : trimmed).trim();
+}
+
+function isRedisReady() {
+  return typeof redisBackend?.isAvailable === 'function' && redisBackend.isAvailable();
+}
+
+/**
+ * Add an email address to the automated suppression list.
+ * @param {string} email
+ * @param {{ reason: 'bounce'|'complaint'|'manual', bounceType?: string, bounceSubType?: string, complaintType?: string, source?: string, timestamp?: string }} [metadata]
+ * @returns {Promise<object|null>}
+ */
+export async function suppressEmailAddress(email, metadata = {}) {
+  const normalized = normalizeEmail(email);
+  if (!normalized) return null;
+
+  const entry = {
+    email: normalized,
+    reason: metadata.reason || 'bounce',
+    bounceType: metadata.bounceType ?? null,
+    bounceSubType: metadata.bounceSubType ?? null,
+    complaintType: metadata.complaintType ?? null,
+    source: metadata.source ?? 'ses',
+    suppressedAt: metadata.timestamp || new Date().toISOString(),
+  };
+
+  suppressedEmails.set(normalized, entry);
+
+  if (isRedisReady()) {
+    try {
+      await redisBackend.set(`${SUPPRESSION_KEY_PREFIX}${normalized}`, entry, SUPPRESSION_TTL_SECONDS);
+    } catch (err) {
+      logger.warn('email.suppression.redisWriteFailed', { email: normalized, error: err.message });
+    }
+  }
+
+  logger.warn('email.recipient.suppressed', entry);
+  return entry;
+}
+
+/**
+ * Check whether an email address is currently suppressed due to a prior bounce or complaint.
+ * @param {string} email
+ * @returns {Promise<boolean>}
+ */
+export async function isEmailSuppressed(email) {
+  const normalized = normalizeEmail(email);
+  if (!normalized) return false;
+
+  if (suppressedEmails.has(normalized)) return true;
+
+  if (isRedisReady()) {
+    try {
+      const entry = await redisBackend.get(`${SUPPRESSION_KEY_PREFIX}${normalized}`);
+      if (entry) {
+        suppressedEmails.set(normalized, entry);
+        return true;
+      }
+    } catch (err) {
+      logger.warn('email.suppression.redisReadFailed', { email: normalized, error: err.message });
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Remove an email address from the suppression list (e.g. after manual verification).
+ * @param {string} email
+ * @returns {Promise<boolean>}
+ */
+export async function unsuppressEmailAddress(email) {
+  const normalized = normalizeEmail(email);
+  if (!normalized) return false;
+
+  const existed = suppressedEmails.delete(normalized);
+  transientBounceCounts.delete(normalized);
+
+  if (isRedisReady()) {
+    try {
+      await redisBackend.delete(`${SUPPRESSION_KEY_PREFIX}${normalized}`);
+      await redisBackend.delete(`${TRANSIENT_BOUNCE_KEY_PREFIX}${normalized}`);
+    } catch (err) {
+      logger.warn('email.suppression.redisDeleteFailed', { email: normalized, error: err.message });
+    }
+  }
+
+  return existed;
+}
+
+/**
+ * Return all currently suppressed email entries cached in this process.
+ * @returns {Array<object>}
+ */
+export function getSuppressedEmails() {
+  return [...suppressedEmails.values()];
+}
+
+/**
+ * Reset in-memory suppression state (intended for unit tests).
+ */
+export function clearSuppressionState() {
+  suppressedEmails.clear();
+  transientBounceCounts.clear();
+}
+
+async function recordTransientBounce(email, bounceInfo) {
+  const normalized = normalizeEmail(email);
+  if (!normalized) return { suppressed: false, count: 0 };
+
+  let nextCount = (transientBounceCounts.get(normalized) ?? 0) + 1;
+  if (isRedisReady()) {
+    try {
+      const stored = await redisBackend.get(`${TRANSIENT_BOUNCE_KEY_PREFIX}${normalized}`);
+      nextCount = Math.max(nextCount, (Number(stored?.count) || 0) + 1);
+      await redisBackend.set(
+        `${TRANSIENT_BOUNCE_KEY_PREFIX}${normalized}`,
+        { count: nextCount },
+        SUPPRESSION_TTL_SECONDS,
+      );
+    } catch {
+      // Fall back to in-memory counter
+    }
+  }
+  transientBounceCounts.set(normalized, nextCount);
+
+  if (nextCount >= TRANSIENT_BOUNCE_THRESHOLD) {
+    await suppressEmailAddress(normalized, {
+      reason: 'bounce',
+      bounceType: bounceInfo?.bounceType || 'Transient',
+      bounceSubType: bounceInfo?.bounceSubType || 'RepeatedTransient',
+      source: 'ses-sns',
+      timestamp: bounceInfo?.timestamp,
+    });
+    return { suppressed: true, count: nextCount };
+  }
+
+  logger.info('email.bounce.transient', {
+    email: normalized,
+    count: nextCount,
+    threshold: TRANSIENT_BOUNCE_THRESHOLD,
+    bounceSubType: bounceInfo?.bounceSubType ?? null,
+  });
+  return { suppressed: false, count: nextCount };
+}
+
+function parseSesSnsEnvelope(rawPayload) {
+  let envelope = rawPayload;
+  if (typeof rawPayload === 'string') {
+    envelope = JSON.parse(rawPayload);
+  }
+  if (!envelope || typeof envelope !== 'object') {
+    throw new Error('Invalid SNS notification payload');
+  }
+
+  if (envelope.Type === 'SubscriptionConfirmation' || envelope.Type === 'UnsubscribeConfirmation') {
+    return {
+      snsType: envelope.Type,
+      subscribeUrl: envelope.SubscribeURL || null,
+      topicArn: envelope.TopicArn || null,
+      event: null,
+    };
+  }
+
+  if (envelope.Type === 'Notification' && envelope.Message) {
+    const parsedMessage =
+      typeof envelope.Message === 'string' ? JSON.parse(envelope.Message) : envelope.Message;
+    return {
+      snsType: 'Notification',
+      topicArn: envelope.TopicArn || null,
+      event: parsedMessage,
+    };
+  }
+
+  return {
+    snsType: 'Direct',
+    topicArn: null,
+    event: envelope,
+  };
+}
+
+/**
+ * Process an AWS SES bounce or complaint notification received via SNS.
+ * Permanent bounces and complaints immediately add recipients to the
+ * suppression list; transient bounces are counted and suppressed after
+ * repeated failures.
+ *
+ * @param {string|object} rawPayload - SNS HTTP JSON/text body or SES event object
+ * @returns {Promise<{ handled: boolean, type: string, suppressed: string[], transient: string[], subscribeUrl?: string|null }>}
+ */
+export async function handleSesSnsNotification(rawPayload) {
+  const { snsType, subscribeUrl, topicArn, event } = parseSesSnsEnvelope(rawPayload);
+
+  if (snsType === 'SubscriptionConfirmation') {
+    logger.info('email.ses.snsSubscriptionConfirmation', { topicArn, subscribeUrl });
+    return {
+      handled: true,
+      type: 'SubscriptionConfirmation',
+      suppressed: [],
+      transient: [],
+      subscribeUrl,
+    };
+  }
+
+  if (snsType === 'UnsubscribeConfirmation') {
+    return {
+      handled: true,
+      type: 'UnsubscribeConfirmation',
+      suppressed: [],
+      transient: [],
+    };
+  }
+
+  const eventType = String(event?.eventType || event?.notificationType || '').toLowerCase();
+  const suppressed = [];
+  const transient = [];
+
+  if (eventType === 'bounce') {
+    const bounce = event.bounce || {};
+    const bounceType = bounce.bounceType || 'Permanent';
+    const recipients = Array.isArray(bounce.bouncedRecipients) ? bounce.bouncedRecipients : [];
+
+    for (const recipient of recipients) {
+      const address = normalizeEmail(recipient?.emailAddress);
+      if (!address) continue;
+
+      if (String(bounceType).toLowerCase() === 'transient') {
+        const res = await recordTransientBounce(address, bounce);
+        if (res.suppressed) suppressed.push(address);
+        else transient.push(address);
+      } else {
+        await suppressEmailAddress(address, {
+          reason: 'bounce',
+          bounceType,
+          bounceSubType: bounce.bounceSubType ?? null,
+          source: 'ses-sns',
+          timestamp: bounce.timestamp,
+        });
+        suppressed.push(address);
+      }
+    }
+
+    return { handled: true, type: 'Bounce', suppressed, transient };
+  }
+
+  if (eventType === 'complaint') {
+    const complaint = event.complaint || {};
+    const recipients = Array.isArray(complaint.complainedRecipients)
+      ? complaint.complainedRecipients
+      : [];
+
+    for (const recipient of recipients) {
+      const address = normalizeEmail(recipient?.emailAddress);
+      if (!address) continue;
+      await suppressEmailAddress(address, {
+        reason: 'complaint',
+        complaintType: complaint.complaintFeedbackType ?? null,
+        source: 'ses-sns',
+        timestamp: complaint.timestamp,
+      });
+      suppressed.push(address);
+    }
+
+    return { handled: true, type: 'Complaint', suppressed, transient };
+  }
+
+  logger.debug('email.ses.unhandledEvent', { eventType: eventType || 'unknown', topicArn });
+  return { handled: false, type: eventType || 'unknown', suppressed, transient };
+}
 
 // Lazily-created nodemailer transport (cached promise so concurrent sends share one)
 let transportPromise = null;
@@ -96,6 +385,15 @@ function isAlignedDomain(fromDomain, dkimDomain) {
  * @returns {Promise<{ success: boolean, messageId?: string, stub?: boolean }>}
  */
 export async function sendEmail(to, { subject, body, html }) {
+  if (await isEmailSuppressed(to)) {
+    logger.warn('email.send.suppressed', { to: normalizeEmail(to), subject });
+    return {
+      success: false,
+      suppressed: true,
+      error: 'Recipient email address is suppressed due to prior bounce or complaint',
+    };
+  }
+
   let t;
   try {
     t = await getTransport();
@@ -110,6 +408,9 @@ export async function sendEmail(to, { subject, body, html }) {
     return { success: true, stub: true };
   }
 
+  const configSet = process.env.SES_CONFIGURATION_SET?.trim();
+  const headers = configSet ? { 'X-SES-CONFIGURATION-SET': configSet } : undefined;
+
   try {
     const info = await t.sendMail({
       from: fromAddress,
@@ -117,6 +418,7 @@ export async function sendEmail(to, { subject, body, html }) {
       subject,
       text: body,
       ...(html && { html }),
+      ...(headers && { headers }),
     });
     logger.info('email.sent', { to, subject, messageId: info.messageId });
     return { success: true, messageId: info.messageId };
@@ -136,7 +438,7 @@ export async function sendEmail(to, { subject, body, html }) {
  * @param {string} params.to    Recipient email address.
  * @param {string} params.token Verification token / OTP.
  * @param {number} [params.ttlMinutes=15] Token lifetime in minutes.
- * @returns {Promise<{sent: boolean, reason?: string}>}
+ * @returns {Promise<{success: boolean, suppressed?: boolean, stub?: boolean, messageId?: string, error?: string}>}
  */
 async function sendVerificationEmail({ to, token, ttlMinutes = 15 }) {
   if (!to || !token) {
@@ -153,8 +455,17 @@ async function sendVerificationEmail({ to, token, ttlMinutes = 15 }) {
     `<p>This code expires in ${ttlMinutes} minutes.</p>` +
     '<p>If you did not create an account, you can safely ignore this email.</p>';
 
-  return sendEmail({ to, subject, text, html });
+  return sendEmail(to, { subject, body: text, html });
 }
 
 export { sendVerificationEmail };
-export default { sendEmail, sendVerificationEmail };
+export default {
+  sendEmail,
+  sendVerificationEmail,
+  handleSesSnsNotification,
+  suppressEmailAddress,
+  isEmailSuppressed,
+  unsuppressEmailAddress,
+  getSuppressedEmails,
+  clearSuppressionState,
+};

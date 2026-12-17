@@ -59,3 +59,18 @@ output "log_archive_bucket" {
   description = "Name of the S3 bucket archiving ECS backend logs long-term."
   value       = aws_s3_bucket.log_archive.bucket
 }
+
+output "ses_configuration_set_name" {
+  description = "Name of the SES configuration set for transactional emails."
+  value       = try(aws_sesv2_configuration_set.transactional[0].configuration_set_name, null)
+}
+
+output "ses_bounces_topic_arn" {
+  description = "ARN of the SNS topic receiving SES bounce notifications."
+  value       = try(aws_sns_topic.ses_bounces[0].arn, null)
+}
+
+output "ses_complaints_topic_arn" {
+  description = "ARN of the SNS topic receiving SES complaint notifications."
+  value       = try(aws_sns_topic.ses_complaints[0].arn, null)
+}

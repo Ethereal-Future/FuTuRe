@@ -21,6 +21,9 @@ import {
   updatePreferences,
   getDeliveryHistory,
   getDeliveryStats,
+  handleSesSnsNotification,
+  getSuppressedEmails,
+  unsuppressEmailAddress,
 } from '../notifications/index.js';
 
 const router = express.Router();
@@ -475,5 +478,53 @@ router.get('/push/monitor/:publicKey', (req, res) => {
   const { publicKey } = req.params;
   res.json({ monitoring: isMonitoring(publicKey), publicKey });
 });
+
+/**
+ * GET /api/v1/notifications/email/suppressions
+ * List email addresses suppressed due to SES bounce or complaint events.
+ */
+router.get('/email/suppressions', (req, res) => {
+  res.json({ suppressions: getSuppressedEmails() });
+});
+
+/**
+ * DELETE /api/v1/notifications/email/suppressions/:email
+ * Remove an email address from the automated suppression list.
+ */
+router.delete('/email/suppressions/:email', async (req, res) => {
+  try {
+    const removed = await unsuppressEmailAddress(req.params.email);
+    if (!removed) {
+      return res.status(404).json({ error: 'Email address not found in suppression list' });
+    }
+    res.json({ removed: true, email: req.params.email.toLowerCase() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * Express handler for AWS SNS SES bounce and complaint notifications.
+ * Mounted before CSRF middleware because SNS delivers text/plain webhook POSTs.
+ */
+export async function sesSnsHandler(req, res) {
+  try {
+    const raw = typeof req.body === 'string' ? req.body : req.body;
+    const allowedTopics = [
+      process.env.SES_BOUNCE_TOPIC_ARN,
+      process.env.SES_COMPLAINT_TOPIC_ARN,
+    ].filter(Boolean);
+
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (allowedTopics.length > 0 && parsed?.TopicArn && !allowedTopics.includes(parsed.TopicArn)) {
+      return res.status(403).json({ error: 'Unexpected SNS TopicArn' });
+    }
+
+    const result = await handleSesSnsNotification(parsed);
+    res.status(200).json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Invalid SES SNS payload' });
+  }
+}
 
 export default router;

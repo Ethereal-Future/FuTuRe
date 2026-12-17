@@ -14,8 +14,9 @@ locals {
 }
 
 resource "aws_sesv2_email_identity" "sending_domain" {
-  count          = local.ses_enabled ? 1 : 0
-  email_identity = var.email_domain
+  count                  = local.ses_enabled ? 1 : 0
+  email_identity         = var.email_domain
+  configuration_set_name = aws_sesv2_configuration_set.transactional[0].configuration_set_name
 
   dkim_signing_attributes {
     next_signing_key_length = "RSA_2048_BIT"
@@ -67,4 +68,186 @@ resource "aws_route53_record" "dmarc" {
   records = [
     "v=DMARC1; p=${var.dmarc_policy}; adkim=r; aspf=r;${var.dmarc_report_email != "" ? " rua=mailto:${var.dmarc_report_email};" : ""}"
   ]
+}
+
+# ── SES Bounce & Complaint Notifications (issue #1729) ───────────────────────
+# Configuration set with dedicated KMS-encrypted SNS topics so bounces and
+# complaints are published for automated suppression-list and sender-reputation
+# management.
+
+data "aws_caller_identity" "current" {}
+
+data "aws_iam_policy_document" "ses_sns_kms" {
+  count = local.ses_enabled ? 1 : 0
+
+  statement {
+    sid       = "EnableRootPermissions"
+    effect    = "Allow"
+    actions   = ["kms:*"]
+    resources = ["*"]
+
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"]
+    }
+  }
+
+  statement {
+    sid       = "AllowSESEncryptSNS"
+    effect    = "Allow"
+    actions   = ["kms:GenerateDataKey*", "kms:Decrypt"]
+    resources = ["*"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["ses.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "AWS:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+  }
+}
+
+resource "aws_kms_key" "ses_sns" {
+  count                   = local.ses_enabled ? 1 : 0
+  description             = "KMS key encrypting SES bounce and complaint SNS topics for ${local.name_prefix}."
+  enable_key_rotation     = true
+  deletion_window_in_days = 7
+  policy                  = data.aws_iam_policy_document.ses_sns_kms[0].json
+}
+
+resource "aws_kms_alias" "ses_sns" {
+  count         = local.ses_enabled ? 1 : 0
+  name          = "alias/${local.name_prefix}-ses-sns"
+  target_key_id = aws_kms_key.ses_sns[0].key_id
+}
+
+resource "aws_sesv2_configuration_set" "transactional" {
+  count                  = local.ses_enabled ? 1 : 0
+  configuration_set_name = "${local.name_prefix}-ses-transactional"
+
+  reputation_options {
+    reputation_metrics_enabled = true
+  }
+
+  sending_options {
+    sending_enabled = true
+  }
+
+  suppression_options {
+    suppressed_reasons = ["BOUNCE", "COMPLAINT"]
+  }
+}
+
+resource "aws_sns_topic" "ses_bounces" {
+  count             = local.ses_enabled ? 1 : 0
+  name              = "${local.name_prefix}-ses-bounces"
+  kms_master_key_id = aws_kms_key.ses_sns[0].arn
+}
+
+resource "aws_sns_topic" "ses_complaints" {
+  count             = local.ses_enabled ? 1 : 0
+  name              = "${local.name_prefix}-ses-complaints"
+  kms_master_key_id = aws_kms_key.ses_sns[0].arn
+}
+
+data "aws_iam_policy_document" "ses_bounces_topic" {
+  count = local.ses_enabled ? 1 : 0
+
+  statement {
+    sid       = "AllowSESPublishBounces"
+    effect    = "Allow"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.ses_bounces[0].arn]
+
+    principals {
+      type        = "Service"
+      identifiers = ["ses.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "AWS:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+
+    condition {
+      test     = "ArnEquals"
+      variable = "AWS:SourceArn"
+      values   = [aws_sesv2_configuration_set.transactional[0].arn]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "ses_complaints_topic" {
+  count = local.ses_enabled ? 1 : 0
+
+  statement {
+    sid       = "AllowSESPublishComplaints"
+    effect    = "Allow"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.ses_complaints[0].arn]
+
+    principals {
+      type        = "Service"
+      identifiers = ["ses.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "AWS:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+
+    condition {
+      test     = "ArnEquals"
+      variable = "AWS:SourceArn"
+      values   = [aws_sesv2_configuration_set.transactional[0].arn]
+    }
+  }
+}
+
+resource "aws_sns_topic_policy" "ses_bounces" {
+  count  = local.ses_enabled ? 1 : 0
+  arn    = aws_sns_topic.ses_bounces[0].arn
+  policy = data.aws_iam_policy_document.ses_bounces_topic[0].json
+}
+
+resource "aws_sns_topic_policy" "ses_complaints" {
+  count  = local.ses_enabled ? 1 : 0
+  arn    = aws_sns_topic.ses_complaints[0].arn
+  policy = data.aws_iam_policy_document.ses_complaints_topic[0].json
+}
+
+resource "aws_sesv2_configuration_set_event_destination" "bounces" {
+  count                  = local.ses_enabled ? 1 : 0
+  configuration_set_name = aws_sesv2_configuration_set.transactional[0].configuration_set_name
+  event_destination_name = "bounces-sns"
+
+  event_destination {
+    enabled              = true
+    matching_event_types = ["BOUNCE"]
+
+    sns_destination {
+      topic_arn = aws_sns_topic.ses_bounces[0].arn
+    }
+  }
+}
+
+resource "aws_sesv2_configuration_set_event_destination" "complaints" {
+  count                  = local.ses_enabled ? 1 : 0
+  configuration_set_name = aws_sesv2_configuration_set.transactional[0].configuration_set_name
+  event_destination_name = "complaints-sns"
+
+  event_destination {
+    enabled              = true
+    matching_event_types = ["COMPLAINT"]
+
+    sns_destination {
+      topic_arn = aws_sns_topic.ses_complaints[0].arn
+    }
+  }
 }
