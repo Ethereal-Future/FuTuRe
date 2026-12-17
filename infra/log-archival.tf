@@ -48,6 +48,11 @@ resource "aws_s3_bucket_lifecycle_configuration" "log_archive" {
     filter {}
 
     transition {
+      days          = var.log_archive_glacier_ir_transition_days
+      storage_class = "GLACIER_IR"
+    }
+
+    transition {
       days          = var.log_archive_glacier_transition_days
       storage_class = "GLACIER"
     }

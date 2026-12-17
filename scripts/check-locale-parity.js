@@ -18,24 +18,38 @@ const __dirname = path.dirname(__filename);
 const LOCALES_DIR = path.join(__dirname, '../frontend/src/i18n/locales');
 const EN_FILE = path.join(LOCALES_DIR, 'en.json');
 
+// Separator that cannot appear in JSON object keys, used to join path segments
+// so literal dotted keys (e.g. 'auth.login.title') are never split.
+const PATH_SEPARATOR = '\u0000';
+
 /**
- * Flattens nested JSON object into dot-notation keys
- * Example: { a: { b: 'value' } } => { 'a.b': 'value' }
+ * Recursively collects leaf paths as arrays of actual object keys.
+ * Example: { a: { b: 'value' } } => [['a', 'b']]
+ * A literal key 'auth.login.title' stays a single segment: [['auth.login.title']]
  */
-function flattenKeys(obj, prefix = '') {
-  const keys = [];
-  
-  for (const key in obj) {
-    const fullKey = prefix ? `${prefix}.${key}` : key;
-    
-    if (typeof obj[key] === 'object' && obj[key] !== null && !Array.isArray(obj[key])) {
-      keys.push(...flattenKeys(obj[key], fullKey));
+function collectKeyPaths(obj, prefix = []) {
+  const paths = [];
+
+  for (const key of Object.keys(obj)) {
+    const pathSegments = [...prefix, key];
+    const value = obj[key];
+
+    if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+      paths.push(...collectKeyPaths(value, pathSegments));
     } else {
-      keys.push(fullKey);
+      paths.push(pathSegments);
     }
   }
-  
-  return keys;
+
+  return paths;
+}
+
+/**
+ * Flattens nested JSON object into displayable keys joined with a separator
+ * that cannot appear in keys, preserving literal dotted keys.
+ */
+function flattenKeys(obj) {
+  return collectKeyPaths(obj).map(segments => segments.join(PATH_SEPARATOR));
 }
 
 /**
@@ -53,10 +67,18 @@ function loadLocaleKeys(filePath) {
 }
 
 /**
+ * Formats a flattened key for display (restores dots between path segments)
+ */
+function formatKey(key) {
+  return key.split(PATH_SEPARATOR).join('.');
+}
+
+/**
  * Finds the difference between two arrays
  */
 function arrayDiff(arr1, arr2) {
-  return arr1.filter(item => !arr2.includes(item));
+  const set = new Set(arr2);
+  return arr1.filter(item => !set.has(item));
 }
 
 function main() {
@@ -96,9 +118,9 @@ function main() {
       hasErrors = true;
       console.log(`❌ ${localeFile.name}: Missing ${missingKeys.length} key(s)`);
       if (missingKeys.length <= 10) {
-        missingKeys.forEach(key => console.log(`   - ${key}`));
+        missingKeys.forEach(key => console.log(`   - ${formatKey(key)}`));
       } else {
-        missingKeys.slice(0, 10).forEach(key => console.log(`   - ${key}`));
+        missingKeys.slice(0, 10).forEach(key => console.log(`   - ${formatKey(key)}`));
         console.log(`   ... and ${missingKeys.length - 10} more`);
       }
       console.log();
@@ -108,9 +130,9 @@ function main() {
       hasErrors = true;
       console.log(`❌ ${localeFile.name}: Extra ${extraKeys.length} key(s) not in en.json`);
       if (extraKeys.length <= 10) {
-        extraKeys.forEach(key => console.log(`   - ${key}`));
+        extraKeys.forEach(key => console.log(`   - ${formatKey(key)}`));
       } else {
-        extraKeys.slice(0, 10).forEach(key => console.log(`   - ${key}`));
+        extraKeys.slice(0, 10).forEach(key => console.log(`   - ${formatKey(key)}`));
         console.log(`   ... and ${extraKeys.length - 10} more`);
       }
       console.log();

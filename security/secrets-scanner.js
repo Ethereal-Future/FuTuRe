@@ -89,6 +89,7 @@ const SECRET_PATTERNS = [
     name: 'Stellar Secret Key',
     pattern: /S[A-Z2-7]{55}/g,
     severity: 'CRITICAL',
+    validator: isValidStellarSecretSeed,
   },
   {
     name: 'Environment Variable with Secret',
@@ -96,6 +97,82 @@ const SECRET_PATTERNS = [
     severity: 'HIGH',
   },
 ];
+
+// Base32 alphabet used by Stellar StrKey encoding
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+// Version byte for Stellar secret seeds (StrKey)
+const STELLAR_SEED_VERSION_BYTE = 0x90;
+
+/**
+ * Decode a base32 string into a Buffer (RFC 4648, no padding).
+ * Returns null if the input contains invalid characters.
+ */
+function base32Decode(input) {
+  let bits = 0;
+  let value = 0;
+  const bytes = [];
+
+  for (const char of input) {
+    const idx = BASE32_ALPHABET.indexOf(char);
+    if (idx === -1) {
+      return null;
+    }
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((value >>> bits) & 0xff);
+    }
+  }
+
+  return Buffer.from(bytes);
+}
+
+/**
+ * Compute the CRC16-XModem checksum used by Stellar StrKey.
+ */
+function crc16Xmodem(buffer) {
+  let crc = 0x0000;
+  for (const byte of buffer) {
+    crc ^= byte << 8;
+    for (let i = 0; i < 8; i++) {
+      if (crc & 0x8000) {
+        crc = ((crc << 1) ^ 0x1021) & 0xffff;
+      } else {
+        crc = (crc << 1) & 0xffff;
+      }
+    }
+  }
+  return crc & 0xffff;
+}
+
+/**
+ * Validate a candidate Stellar secret seed (StrKey) by base32-decoding it
+ * and verifying the version byte and CRC16 checksum.
+ */
+export function isValidStellarSecretSeed(candidate) {
+  if (typeof candidate !== 'string' || candidate.length !== 56) {
+    return false;
+  }
+  if (!candidate.startsWith('S')) {
+    return false;
+  }
+
+  const decoded = base32Decode(candidate);
+  if (!decoded || decoded.length !== 35) {
+    return false;
+  }
+
+  const versionByte = decoded[0];
+  if (versionByte !== STELLAR_SEED_VERSION_BYTE) {
+    return false;
+  }
+
+  const payload = decoded.subarray(0, 33);
+  const checksum = decoded.readUInt16LE(33);
+  return crc16Xmodem(payload) === checksum;
+}
 
 // Directories to exclude from scanning
 const EXCLUDE_DIRS = [
@@ -134,10 +211,14 @@ async function scanFile(filePath) {
     const content = await fs.readFile(filePath, 'utf-8');
     const findings = [];
 
-    for (const { name, pattern, severity } of SECRET_PATTERNS) {
+    for (const { name, pattern, severity, validator } of SECRET_PATTERNS) {
       const matches = content.match(pattern);
       if (matches) {
         for (const match of matches) {
+          if (validator && !validator(match)) {
+            continue;
+          }
+
           // Get line number
           const lines = content.split('\n');
           const lineNumber = lines.findIndex(line => line.includes(match)) + 1;
@@ -270,7 +351,11 @@ async function main() {
   }
 }
 
-main().catch(error => {
-  console.error('Scan failed:', error);
-  process.exit(1);
-});
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  main().catch(error => {
+    console.error('Scan failed:', error);
+    process.exit(1);
+  });
+}
