@@ -2,6 +2,7 @@ import { Component } from 'react';
 import * as Sentry from '@sentry/react';
 import { logError } from '../utils/errorLogger';
 import { clearAppCache } from '../utils/cacheReset';
+import { subscribeToPathname } from '../utils/pathnameObserver';
 import i18n from '../i18n';
 
 const SENSITIVE_RE = /S[0-9A-Z]{54}|(?:secret|privateKey|password|token)(?=\s*[:=])/gi;
@@ -36,6 +37,20 @@ export class ErrorBoundary extends Component {
   static getDerivedStateFromError(error) {
     return { error };
   }
+
+  componentDidMount() {
+    this.unsubscribeFromPathname = subscribeToPathname(this.handlePathnameChange);
+  }
+
+  componentWillUnmount() {
+    this.unsubscribeFromPathname?.();
+  }
+
+  // An error belongs to the route that threw it: navigating away must not leave
+  // the user stuck on a stale error screen (#1705).
+  handlePathnameChange = () => {
+    if (this.state.error) this.setState({ error: null, errorInfo: null });
+  };
 
   componentDidCatch(error, errorInfo) {
     this.setState({ errorInfo });
