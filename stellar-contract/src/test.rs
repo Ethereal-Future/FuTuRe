@@ -6,6 +6,153 @@ use super::{
 };
 use soroban_sdk::{testutils::Address as _, Address, Env, Vec};
 
+// ── Multisig governance (#1742) ──────────────────────────────────────────────
+
+fn multisig_setup(
+    env: &Env,
+    signers: &[Address],
+    threshold: u32,
+    timelock: u64,
+) -> (Address, multisig_governance::MultisigGovernanceClient<'static>) {
+    let contract_id = env.register_contract(None, multisig_governance::MultisigGovernance);
+    let client = multisig_governance::MultisigGovernanceClient::new(env, &contract_id);
+    let admin = Address::generate(env);
+    let mut signer_vec = Vec::new(env);
+    for signer in signers {
+        signer_vec.push_back(signer.clone());
+    }
+    client.init(&admin, &signer_vec, &threshold, &timelock);
+    (contract_id, client)
+}
+
+#[test]
+fn test_multisig_proposal_approved_at_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let signers = [
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let (_, client) = multisig_setup(&env, &signers, 2, 0);
+    let recipient = Address::generate(&env);
+
+    let proposal_id = client.propose(&signers[0], &recipient, &1_000i128);
+    client.approve(&signers[0], &proposal_id);
+    assert!(!client.is_approved(&proposal_id));
+
+    client.approve(&signers[1], &proposal_id);
+    assert!(client.is_approved(&proposal_id));
+}
+
+#[test]
+fn test_multisig_proposal_rejected_below_threshold() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let signers = [
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let (_, client) = multisig_setup(&env, &signers, 2, 0);
+    let recipient = Address::generate(&env);
+
+    let proposal_id = client.propose(&signers[0], &recipient, &1_000i128);
+    client.approve(&signers[0], &proposal_id);
+
+    let err = client.try_execute(&signers[0], &proposal_id).unwrap_err().unwrap();
+    assert_eq!(err, Error::Unauthorized);
+}
+
+#[test]
+fn test_multisig_duplicate_approval_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let signers = [
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let (_, client) = multisig_setup(&env, &signers, 2, 0);
+    let recipient = Address::generate(&env);
+
+    let proposal_id = client.propose(&signers[0], &recipient, &1_000i128);
+    client.approve(&signers[0], &proposal_id);
+
+    let err = client.try_approve(&signers[0], &proposal_id).unwrap_err().unwrap();
+    assert_eq!(err, Error::AlreadyApproved);
+    assert!(!client.is_approved(&proposal_id));
+}
+
+#[test]
+fn test_multisig_execution_rejected_before_timelock_elapses() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let signers = [
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let timelock = DAY;
+    let (_, client) = multisig_setup(&env, &signers, 2, timelock);
+    let recipient = Address::generate(&env);
+    let start = 1_000_000u64;
+    advance_ledger(&env, start, 0);
+
+    let proposal_id = client.propose(&signers[0], &recipient, &1_000i128);
+    client.approve(&signers[0], &proposal_id);
+    client.approve(&signers[1], &proposal_id);
+
+    advance_ledger(&env, start, timelock - 1);
+    let err = client.try_execute(&signers[0], &proposal_id).unwrap_err().unwrap();
+    assert_eq!(err, Error::TimelockNotElapsed);
+}
+
+#[test]
+fn test_multisig_execution_succeeds_after_timelock_elapses() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let signers = [
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let timelock = DAY;
+    let (_, client) = multisig_setup(&env, &signers, 2, timelock);
+    let recipient = Address::generate(&env);
+    let start = 1_000_000u64;
+    advance_ledger(&env, start, 0);
+
+    let proposal_id = client.propose(&signers[0], &recipient, &1_000i128);
+    client.approve(&signers[0], &proposal_id);
+    client.approve(&signers[1], &proposal_id);
+
+    advance_ledger(&env, start, timelock);
+    client.execute(&signers[0], &proposal_id);
+    assert!(client.is_executed(&proposal_id));
+}
+
+#[test]
+fn test_multisig_rejected_while_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let signers = [
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let (_, client) = multisig_setup(&env, &signers, 2, 0);
+    let recipient = Address::generate(&env);
+
+    let proposal_id = client.propose(&signers[0], &recipient, &1_000i128);
+    client.approve(&signers[0], &proposal_id);
+    client.approve(&signers[1], &proposal_id);
+
+    client.pause(&signers[0]);
+    let err = client.try_execute(&signers[0], &proposal_id).unwrap_err().unwrap();
+    assert_eq!(err, Error::ContractPaused);
+}
+
 const HOUR: u64 = 60 * 60;
 const DAY: u64 = 24 * HOUR;
 const THIRTY_DAYS: u64 = 30 * DAY;

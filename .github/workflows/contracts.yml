@@ -44,6 +44,29 @@ jobs:
       - name: Verify provider
         run: npm run test:contracts:provider
 
+  soroban:
+    name: Soroban Contract Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Run Soroban contract tests
+        run: cargo test --workspace --all-features
+        working-directory: contracts/soroban
+
   breaking-changes:
     name: Breaking Change Detection
     runs-on: ubuntu-latest

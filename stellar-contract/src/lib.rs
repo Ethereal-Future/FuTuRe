@@ -1388,6 +1388,7 @@ impl PredictionMarket {
     }
 }
 
+pub mod multisig;
 pub mod stream_payment;
 
 #[cfg(test)]
