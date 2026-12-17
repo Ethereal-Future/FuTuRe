@@ -14,8 +14,9 @@ export const stellarSecretKey = () =>
 
 /** Generates valid asset amounts with configurable decimal places (default 7 for XLM). */
 export const assetAmount = (decimals = 7) => {
-  const maxValue = Math.pow(10, 18 - decimals) - 1;
-  return fc.integer({ min: 1, max: maxValue }).map(units => (units / Math.pow(10, decimals)).toFixed(decimals));
+  const boundedDecimals = Math.min(Math.max(decimals, 0), 7);
+  const maxValue = Math.pow(10, 18 - boundedDecimals) - 1;
+  return fc.integer({ min: 1, max: maxValue }).map(units => (units / Math.pow(10, boundedDecimals)).toFixed(boundedDecimals));
 };
 
 /** Generates valid XLM amounts: positive, max 7 decimal places, within Stellar limits. */
