@@ -44,6 +44,17 @@ jobs:
           # Storybook needs VITE_ variables at build time; use safe defaults
           VITE_API_URL: http://localhost:3001
 
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+        working-directory: frontend
+
+      - name: Run Storybook test-runner (visual regression)
+        run: npm run test-storybook:ci
+        working-directory: frontend
+        env:
+          # Storybook needs VITE_ variables at build time; use safe defaults
+          VITE_API_URL: http://localhost:3001
+
       - name: Upload Storybook artifact
         if: github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -51,3 +62,14 @@ jobs:
           name: storybook-static
           path: frontend/storybook-static
           retention-days: 7
+
+      - name: Upload visual regression diff artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: storybook-visual-diffs
+          path: |
+            frontend/storybook-test-results
+            frontend/__image_snapshots__/__diff_output__
+          retention-days: 14
+          if-no-files-found: ignore

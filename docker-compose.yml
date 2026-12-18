@@ -147,6 +147,49 @@ services:
           cpus: "0.1"
           memory: 128M
 
+  # Local standalone Stellar network for deterministic Playwright E2E tests.
+  # Replaces the public testnet (Friendbot rate limits / network latency) with
+  # an in-container Horizon + Friendbot + Soroban RPC instance.
+  stellar:
+    image: stellar/quickstart:latest
+    restart: unless-stopped
+    # `--standalone` boots a private single-node network with a pre-funded
+    # root account and a local Friendbot, so tests never touch the public
+    # testnet. `--enable-soroban-rpc` exposes the RPC endpoint used by the
+    # backend's Soroban integration.
+    command:
+      - "--standalone"
+      - "--enable-soroban-rpc"
+      - "--protocol-version"
+      - "21"
+    ports:
+      # Horizon (local replacement for https://horizon-testnet.stellar.org)
+      - "8000:8000"
+      # Friendbot (local replacement for the public testnet Friendbot)
+      - "8001:8001"
+      # Soroban RPC
+      - "8002:8002"
+    environment:
+      # Deterministic network passphrase for the standalone network so
+      # transaction signing in tests is reproducible.
+      NETWORK_PASSPHRASE: "Standalone Network ; February 2017"
+      TZ: UTC
+    healthcheck:
+      # Horizon's /health endpoint returns 200 once the ledger is serving.
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+
 volumes:
   db_data:
   redis_data:
