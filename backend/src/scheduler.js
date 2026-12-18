@@ -11,6 +11,7 @@ import { refreshAllRates, RATE_REFRESH_INTERVAL_MS } from './services/exchangeRa
 import { syncSanctionsList } from './compliance/sanctionsSync.js';
 import { drainAmlAlertDlq } from './compliance/amlMonitor.js';
 import { cleanupStaleNotifications } from './notifications/service.js';
+import { pollSorobanEvents } from './services/sorobanEventIndexer.js';
 
 let intervals = [];
 
@@ -207,6 +208,22 @@ export async function startScheduler() {
     }
   }, 24 * 60 * 60 * 1000); // Every 24 hours
   intervals.push(notificationCleanupInterval);
+
+  // Soroban contract event indexer (#1737) - poll getEvents every 5 seconds
+  // and persist normalized ScVal payloads into indexed PostgreSQL tables.
+  // Checkpointing is handled in the service layer so restarts resume without
+  // dropping events.
+  const sorobanEventIndexerInterval = setInterval(async () => {
+    try {
+      const result = await pollSorobanEvents();
+      if (result && result.persisted > 0) {
+        logger.info('scheduler.sorobanEvents.persisted', { count: result.persisted });
+      }
+    } catch (err) {
+      logger.error('scheduler.sorobanEvents.failed', { error: err.message });
+    }
+  }, 5 * 1000);
+  intervals.push(sorobanEventIndexerInterval);
 }
 
 export function stopScheduler() {

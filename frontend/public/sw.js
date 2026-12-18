@@ -58,19 +58,116 @@ self.addEventListener('fetch', (e) => {
   );
 });
 
-// Background sync: notify the client to prompt for secret key re-entry.
-// Queued items contain only the payment intent (no secret key), so the SW
-// cannot replay them autonomously — the user must authorise each one.
+// Background sync: replay queued payment intents when connectivity returns.
+// Intents that carry a signed XDR can be broadcast autonomously; intents that
+// still require the user's secret key are handed back to the client.
+const SYNC_TAG = 'sync-transactions';
+const BROADCAST_ENDPOINT = '/api/stellar/transaction/submit';
+const MAX_SYNC_ATTEMPTS = 5;
+
 self.addEventListener('sync', (e) => {
-  if (e.tag === 'sync-transactions') {
-    e.waitUntil(notifyClientToReplay());
+  if (e.tag === SYNC_TAG) {
+    e.waitUntil(processQueuedTransactions());
   }
 });
 
+async function processQueuedTransactions() {
+  let db;
+  try {
+    db = await openDB();
+  } catch (err) {
+    await broadcastToClients({ type: 'SYNC_FAILED', error: String(err) });
+    return;
+  }
+
+  let items = [];
+  try {
+    items = await db.getAll('pending-transactions');
+  } catch (err) {
+    await broadcastToClients({ type: 'SYNC_FAILED', error: String(err) });
+    return;
+  }
+
+  if (!items || items.length === 0) {
+    await broadcastToClients({ type: 'SYNC_COMPLETE', synced: 0, failed: 0 });
+    return;
+  }
+
+  let synced = 0;
+  let failed = 0;
+  let needsAuthorization = false;
+
+  for (const item of items) {
+    // Intents without a signed XDR cannot be broadcast by the SW; the user
+    // must re-enter their secret key to authorise them.
+    if (!item.signedXdr) {
+      needsAuthorization = true;
+      continue;
+    }
+
+    try {
+      const res = await fetch(BROADCAST_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          signedXdr: item.signedXdr,
+          recipient: item.recipient,
+          amount: item.amount,
+          asset: item.asset,
+          memo: item.memo,
+          sourcePublicKey: item.sourcePublicKey,
+          createdAt: item.createdAt,
+        }),
+      });
+
+      if (res.ok) {
+        await db.delete('pending-transactions', item.id);
+        synced += 1;
+      } else {
+        failed += 1;
+        await markRetry(db, item, `HTTP ${res.status}`);
+      }
+    } catch (err) {
+      failed += 1;
+      await markRetry(db, item, String(err));
+    }
+  }
+
+  if (needsAuthorization) {
+    await notifyClientToReplay();
+  }
+
+  if (failed > 0) {
+    await broadcastToClients({ type: 'SYNC_FAILED', synced, failed });
+  } else {
+    await broadcastToClients({ type: 'SYNC_COMPLETE', synced, failed });
+  }
+}
+
+async function markRetry(db, item, error) {
+  const attempts = (item.attempts || 0) + 1;
+  const updated = {
+    ...item,
+    status: attempts >= MAX_SYNC_ATTEMPTS ? 'failed' : 'queued',
+    attempts,
+    lastError: error,
+    lastAttemptAt: Date.now(),
+  };
+  try {
+    await db.put('pending-transactions', updated);
+  } catch (_) {
+    // Best-effort retry metadata update.
+  }
+}
+
 async function notifyClientToReplay() {
+  await broadcastToClients({ type: 'REPLAY_QUEUED_PAYMENTS' });
+}
+
+async function broadcastToClients(message) {
   const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
   for (const client of clients) {
-    client.postMessage({ type: 'REPLAY_QUEUED_PAYMENTS' });
+    client.postMessage(message);
   }
 }
 
@@ -79,7 +176,10 @@ function openDB() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open('stellar-offline', 1);
     req.onupgradeneeded = () => {
-      req.result.createObjectStore('pending-transactions', { keyPath: 'id', autoIncrement: true });
+      const db = req.result;
+      if (!db.objectStoreNames.contains('pending-transactions')) {
+        db.createObjectStore('pending-transactions', { keyPath: 'id', autoIncrement: true });
+      }
     };
     req.onsuccess = () => {
       const db = req.result;
@@ -87,6 +187,12 @@ function openDB() {
         getAll: (store) => new Promise((res, rej) => {
           const tx = db.transaction(store, 'readonly');
           const r = tx.objectStore(store).getAll();
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error);
+        }),
+        put: (store, value) => new Promise((res, rej) => {
+          const tx = db.transaction(store, 'readwrite');
+          const r = tx.objectStore(store).put(value);
           r.onsuccess = () => res(r.result);
           r.onerror = () => rej(r.error);
         }),

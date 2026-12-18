@@ -8,6 +8,7 @@ import { MultiLevelCache } from '../cache/multi-level.js';
 import { eventMonitor } from '../eventSourcing/index.js';
 import logger, { withContext } from '../config/logger.js';
 import { getConfig } from '../config/env.js';
+import { amlMonitor } from '../compliance/amlMonitor.js';
 
 const TRANSACTION_CACHE_TTL = 30 * 60 * 1000; // 30 minutes
 const MAX_TRANSACTIONS_PER_PAGE = 100;
@@ -386,6 +387,76 @@ class TransactionService {
         metadata: { source: 'horizon-api' }
       });
     }
+  }
+
+  /**
+   * Screen a transaction through the AML risk engine before ledger submission.
+   * @param {object} tx - Transaction payload about to be submitted
+   * @returns {Promise<{riskScore: number, paused: boolean, reason: string|null, assessment: object}>}
+   */
+  async screenTransactionForAml(tx) {
+    const assessment = await amlMonitor.preSubmissionScreen(tx);
+    const riskScore = Number(assessment?.riskScore ?? 0);
+    const paused = riskScore > 80;
+
+    if (paused) {
+      const reason = assessment?.reason || 'AML risk score exceeds threshold';
+      await amlMonitor.persistPausedRiskRecord(tx, { ...assessment, riskScore, reason });
+      await amlMonitor.alertComplianceOfficers(tx, { ...assessment, riskScore, reason });
+      withContext(logger, { action: 'screenTransactionForAml' }).warn('Transaction paused for AML review', {
+        hash: tx?.hash,
+        source: tx?.source_account,
+        riskScore,
+        reason,
+      });
+    }
+
+    return {
+      riskScore,
+      paused,
+      reason: paused ? (assessment?.reason || 'AML risk score exceeds threshold') : null,
+      assessment,
+    };
+  }
+
+  /**
+   * Submit a transaction to the ledger after AML pre-submission screening.
+   * High-risk transactions (score > 80) are paused and never broadcast.
+   * @param {object} tx - Transaction payload to submit
+   * @returns {Promise<{submitted: boolean, paused: boolean, riskScore: number, reason: string|null, result?: object}>}
+   */
+  async submitTransaction(tx) {
+    const screening = await this.screenTransactionForAml(tx);
+
+    if (screening.paused) {
+      return {
+        submitted: false,
+        paused: true,
+        riskScore: screening.riskScore,
+        reason: screening.reason,
+      };
+    }
+
+    const server = this.getHorizonServer();
+    const result = await server.submitTransaction(tx);
+
+    await eventMonitor.publishEvent(tx.source_account, {
+      type: 'TransactionSubmitted',
+      data: {
+        hash: result?.hash || tx.hash,
+        riskScore: screening.riskScore,
+      },
+      version: 1,
+      metadata: { source: 'transaction-service' }
+    });
+
+    return {
+      submitted: true,
+      paused: false,
+      riskScore: screening.riskScore,
+      reason: null,
+      result,
+    };
   }
 
   /**

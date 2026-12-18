@@ -485,6 +485,129 @@ router.get('/risk/user', authMiddleware, async (req, res) => {
   res.json(result);
 });
 
+/**
+ * @swagger
+ * /api/compliance/risk/transaction/{transactionId}:
+ *   get:
+ *     summary: Get the persisted AML risk score and contributing factors for a transaction
+ *     tags: [Compliance]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: transactionId
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Persisted risk assessment
+ *       401:
+ *         description: Unauthorized
+ *       404:
+ *         description: Risk assessment not found
+ */
+router.get('/risk/transaction/:transactionId', authMiddleware, async (req, res) => {
+  try {
+    const { transactionId } = req.params;
+    const assessment = await riskScorer.getTransactionRisk(transactionId);
+    if (!assessment) {
+      return res.status(404).json({ error: 'Risk assessment not found for transaction' });
+    }
+    res.json(assessment);
+  } catch (err) {
+    if (err instanceof RequestAbortedError) return;
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * @swagger
+ * /api/compliance/risk/paused:
+ *   get:
+ *     summary: List high-risk transactions paused pending compliance review
+ *     tags: [Compliance]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Paused transactions
+ *       401:
+ *         description: Unauthorized
+ *       403:
+ *         description: Forbidden
+ */
+router.get('/risk/paused', requireRole('COMPLIANCE', 'ADMIN'), async (req, res) => {
+  try {
+    const paused = await riskScorer.listPausedTransactions();
+    res.json(paused);
+  } catch (err) {
+    if (err instanceof RequestAbortedError) return;
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * @swagger
+ * /api/compliance/risk/{transactionId}/review:
+ *   post:
+ *     summary: Approve/release or block a paused high-risk transaction
+ *     tags: [Compliance]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: transactionId
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [decision]
+ *             properties:
+ *               decision: { type: string, enum: [APPROVE, RELEASE, BLOCK] }
+ *               reason: { type: string }
+ *     responses:
+ *       200:
+ *         description: Review recorded
+ *       400:
+ *         description: Invalid decision or transaction not paused
+ *       401:
+ *         description: Unauthorized
+ *       403:
+ *         description: Forbidden
+ *       404:
+ *         description: Transaction not found
+ */
+router.post('/risk/:transactionId/review', requireRole('COMPLIANCE', 'ADMIN'), async (req, res) => {
+  try {
+    const { transactionId } = req.params;
+    const { decision, reason } = req.body || {};
+    const normalized = typeof decision === 'string' ? decision.toUpperCase() : '';
+    if (!['APPROVE', 'RELEASE', 'BLOCK'].includes(normalized)) {
+      return res.status(400).json({ error: 'decision must be one of APPROVE, RELEASE, BLOCK' });
+    }
+    const result = await riskScorer.reviewTransactionRisk(transactionId, {
+      decision: normalized,
+      reason: reason || null,
+      reviewerId: req.user.id,
+    });
+    await complianceAudit.log('AML_RISK_REVIEWED', req.user.id, {
+      transactionId,
+      decision: normalized,
+      reason: reason || null,
+    });
+    res.json(result);
+  } catch (err) {
+    if (err instanceof RequestAbortedError) return;
+    if (err.statusCode === 404) return res.status(404).json({ error: err.message });
+    if (err.statusCode === 400) return res.status(400).json({ error: err.message });
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ── Audit Trail ───────────────────────────────────────────────────────────────
 
 /**

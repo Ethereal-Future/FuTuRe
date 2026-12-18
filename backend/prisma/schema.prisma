@@ -1065,3 +1065,56 @@ model RecoveryApproval {
   @@index([requestId])
   @@index([requestId, approvedAt])
 }
+
+// ─── Soroban Contract Event Indexing (#1737) ─────────────────────────────────
+
+// Normalized Soroban contract events streamed from the getEvents RPC method.
+// The composite unique constraint on (ledger, txHash, eventIndex) makes
+// ingestion idempotent so replays after a restart never duplicate rows.
+model SorobanContractEvent {
+  id             String   @id @default(uuid())
+  contractId     String
+  ledger         Int
+  txHash         String
+  eventIndex     Int
+  topic          String?
+  eventType      String?
+  decodedPayload Json?
+  rawXdr         String
+  ledgerClosedAt DateTime?
+  createdAt      DateTime @default(now())
+
+  @@unique([ledger, txHash, eventIndex])
+  @@index([contractId, ledger])
+  @@index([ledger])
+  @@index([ledgerClosedAt])
+}
+
+// Restart checkpoint for the Soroban event indexer. Updated in the same
+// transaction as the event batch it covers so no events are dropped.
+model SorobanIndexerCheckpoint {
+  indexerName String   @id
+  lastLedger  Int      @default(0)
+  lastCursor  String?
+  updatedAt   DateTime @updatedAt
+}
+
+// ─── AML Risk Scoring (#1739) ────────────────────────────────────────────────
+
+// Persisted AML risk score (0-100) and pause decision for a transaction,
+// evaluated before ledger submission.
+model AMLTransactionRisk {
+  id            String    @id @default(uuid())
+  transactionId String
+  userId        String
+  score         Int
+  level         String
+  factors       Json      @default("{}")
+  paused        Boolean   @default(false)
+  reviewedAt    DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([transactionId])
+  @@index([userId, createdAt])
+  @@index([paused])
+}
