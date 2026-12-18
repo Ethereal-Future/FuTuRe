@@ -39,10 +39,21 @@ function formatDisplay(value) {
 
 const NUM_RUNS = 1000;
 
-/** Generates strings that contain only digits and at most one '.'. */
+/**
+ * Generates strings that contain only digits and at most one '.'.
+ * Built from strings (not floats) so the fractional part is bounded to
+ * 0–7 digits, matching Stellar's stroop precision limit.
+ */
 const validDecimalString = fc.oneof(
   fc.nat().map(String),
-  fc.tuple(fc.nat(), fc.nat({ max: 9_999_999 })).map(([i, d]) => `${i}.${d}`),
+  fc.tuple(
+    fc.nat(),
+    fc.integer({ min: 0, max: 7 }),
+    fc.stringMatching(/^[0-9]*$/),
+  ).map(([i, fracLen, digits]) => {
+    const frac = digits.slice(0, fracLen).padEnd(fracLen, '0');
+    return fracLen === 0 ? String(i) : `${i}.${frac}`;
+  }),
 );
 
 /** Generates valid Stellar amounts: non-negative, ≤ 7 decimal places, within max. */

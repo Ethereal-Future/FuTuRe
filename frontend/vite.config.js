@@ -48,8 +48,11 @@ export default defineConfig(({ mode }) => {
       // Fail the build early if required env vars are absent.
       // Keep this list in sync with the ENV_SCHEMA in src/env.js.
       envValidationPlugin(['VITE_API_URL']),
-      // Bundle analysis: generates stats.html after `npm run build`
-      visualizer({ filename: 'stats.html', gzipSize: true, brotliSize: true }),
+      // Bundle analysis: only generate stats.html when ANALYZE=true
+      // (e.g. via `npm run build:analyze`), keeping CI builds fast.
+      process.env.ANALYZE === 'true'
+        ? visualizer({ filename: 'stats.html', gzipSize: true, brotliSize: true })
+        : null,
       // Sentry: Upload source maps for error reporting (only in production)
       mode === 'production' && env.VITE_SENTRY_DSN
         ? sentryVitePlugin({
