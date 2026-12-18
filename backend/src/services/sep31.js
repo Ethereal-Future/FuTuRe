@@ -21,7 +21,24 @@ import { authenticateWithAnchor, validateSep31AnchorDomain } from './sep10.js';
 import { assertDnsPin, validatePublicHttpsUrl } from '../utils/ssrfValidator.js';
 
 const FETCH_TIMEOUT_MS = 10000;
-const TERMINAL_SEP31_STATUSES = new Set(['completed', 'error', 'expired', 'rejected']);
+
+/**
+ * Terminal SEP-31 statuses shared by the status poller and the API response
+ * mapping. `refunded` and `expired` must stop polling just like `completed`,
+ * `error`, and `rejected` (#1812).
+ */
+export const TERMINAL_SEP31_STATUSES = new Set([
+  'completed',
+  'error',
+  'expired',
+  'refunded',
+  'rejected',
+]);
+
+/** Default bounds for anchor-supplied polling delays (#1811). */
+export const SEP31_MIN_POLL_DELAY_MS = 5 * 1000;
+export const SEP31_MAX_POLL_DELAY_MS = 10 * 60 * 1000;
+
 const POLL_PHASES = {
   initialMs: 15 * 1000,
   mediumMs: 2 * 60 * 1000,
@@ -71,37 +88,83 @@ function normalizeDomain(domain) {
     .replace(/\/+$/, '');
 }
 
-function isTerminalStatus(status) {
+/** True when the anchor status means no further polling is required. */
+export function isTerminalStatus(status) {
   return TERMINAL_SEP31_STATUSES.has(String(status || '').toLowerCase());
 }
 
+function delayLimitFromEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function getPollDelayLimits() {
+  const min = delayLimitFromEnv('SEP31_MIN_POLL_DELAY_MS', SEP31_MIN_POLL_DELAY_MS);
+  const max = delayLimitFromEnv('SEP31_MAX_POLL_DELAY_MS', SEP31_MAX_POLL_DELAY_MS);
+  return { min: Math.min(min, max), max: Math.max(min, max) };
+}
+
 function parseSeconds(value) {
+  if (value === undefined || value === null) return null;
   const num = Number(value);
-  return Number.isFinite(num) && num > 0 ? num : null;
+  return Number.isFinite(num) ? num : null;
 }
 
 function getAnchorRecommendedDelayMs(transaction, nowMs) {
   const retryAfterSeconds = parseSeconds(transaction?.retry_after);
-  if (retryAfterSeconds) return retryAfterSeconds * 1000;
+  if (retryAfterSeconds !== null) return retryAfterSeconds * 1000;
 
   const etaSeconds = parseSeconds(transaction?.eta);
-  if (etaSeconds) return etaSeconds * 1000;
+  if (etaSeconds !== null) return etaSeconds * 1000;
 
   const etaDate = transaction?.eta ? Date.parse(transaction.eta) : Number.NaN;
-  if (Number.isFinite(etaDate) && etaDate > nowMs) {
+  if (Number.isFinite(etaDate)) {
     return etaDate - nowMs;
   }
   return null;
 }
 
+function clampAnchorDelayMs(delayMs, transaction, { min, max }) {
+  const clampedDelayMs = Math.min(max, Math.max(min, delayMs));
+  if (clampedDelayMs !== delayMs) {
+    logger.warn('sep31.calculateNextPollAt.anchorDelayClamped', {
+      status: transaction?.status,
+      recommendedDelayMs: delayMs,
+      clampedDelayMs,
+      minDelayMs: min,
+      maxDelayMs: max,
+    });
+  }
+  return clampedDelayMs;
+}
+
 /**
  * Determine next polling timestamp based on transaction age + anchor guidance.
+ * Anchor-supplied delays are clamped to [SEP31_MIN_POLL_DELAY_MS,
+ * SEP31_MAX_POLL_DELAY_MS] (overridable via env) so zero/negative/oversized
+ * values cannot hot-loop an anchor or exhaust its rate limit (#1811).
  * @param {{createdAt: Date|string, pollCount?: number}} row
  * @param {object} transaction
  * @param {Date} [now]
- * @returns {Date}
+ * @param {{minDelayMs?: number, maxDelayMs?: number}} [options] - Per-call delay bounds override
+ * @returns {Date|null} `null` for terminal statuses, which must not be polled again
  */
-export function calculateNextSep31PollAt(row, transaction, now = new Date()) {
+export function calculateNextSep31PollAt(row, transaction, now = new Date(), options = {}) {
+  if (isTerminalStatus(transaction?.status)) return null;
+
+  const limits = getPollDelayLimits();
+  if (Number.isFinite(options?.minDelayMs) && options.minDelayMs > 0) {
+    limits.min = options.minDelayMs;
+  }
+  if (Number.isFinite(options?.maxDelayMs) && options.maxDelayMs > 0) {
+    limits.max = options.maxDelayMs;
+  }
+  if (limits.max < limits.min) {
+    [limits.min, limits.max] = [limits.max, limits.min];
+  }
+
   const nowMs = now.getTime();
   const createdMs = new Date(row.createdAt).getTime();
   const ageMs = Math.max(0, nowMs - createdMs);
@@ -112,7 +175,10 @@ export function calculateNextSep31PollAt(row, transaction, now = new Date()) {
   else baseDelayMs = POLL_PHASES.slowMs;
 
   const anchorDelayMs = getAnchorRecommendedDelayMs(transaction, nowMs);
-  const delayMs = anchorDelayMs ? Math.max(baseDelayMs, anchorDelayMs) : baseDelayMs;
+  const delayMs = anchorDelayMs === null
+    ? baseDelayMs
+    : clampAnchorDelayMs(anchorDelayMs, transaction, limits);
+
   return new Date(nowMs + delayMs);
 }
 
