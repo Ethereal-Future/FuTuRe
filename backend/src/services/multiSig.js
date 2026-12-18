@@ -31,12 +31,79 @@ export async function getAuthenticatedPublicKey(userId) {
   return user?.publicKey ?? null;
 }
 
-export async function isAuthorizedSigner(sourcePublicKey, callerPublicKey) {
+const OPERATION_THRESHOLD_KEYS = {
+  low: 'low_threshold',
+  medium: 'med_threshold',
+  high: 'high_threshold',
+};
+
+function normalizeOperationType(operationType) {
+  if (!operationType) return 'medium';
+  const normalized = String(operationType).toLowerCase();
+  if (normalized === 'low' || normalized === 'medium' || normalized === 'high') return normalized;
+  if (normalized === 'med') return 'medium';
+  return 'medium';
+}
+
+function getThresholdForOperation(thresholds, operationType) {
+  if (!thresholds) return 0;
+  const key = OPERATION_THRESHOLD_KEYS[normalizeOperationType(operationType)];
+  const value = thresholds[key] ?? thresholds[normalizeOperationType(operationType)];
+  return Number(value ?? 0);
+}
+
+/**
+ * Pure, weight- and threshold-aware authorization check for a multi-sig account.
+ * @param {object} params
+ * @param {string} params.sourcePublicKey - Account id/public key of the multi-sig account
+ * @param {string} params.callerPublicKey - Public key of the caller
+ * @param {Array<{key?: string, publicKey?: string, weight: number}>} [params.signers] - Account signers
+ * @param {object} [params.thresholds] - Account thresholds ({low_threshold, med_threshold, high_threshold} or {low, medium, high})
+ * @param {number} [params.masterKeyWeight] - Master key weight (defaults to thresholds.master_key_weight)
+ * @param {'low'|'medium'|'high'} [params.operationType='medium'] - Operation threshold to check
+ * @returns {boolean} Whether the caller's weight meets the relevant threshold
+ */
+export function isAuthorizedSignerWithWeights({
+  sourcePublicKey,
+  callerPublicKey,
+  signers = [],
+  thresholds = {},
+  masterKeyWeight,
+  operationType = 'medium',
+} = {}) {
   if (!sourcePublicKey || !callerPublicKey) return false;
-  if (sourcePublicKey === callerPublicKey) return true;
+
+  const requiredThreshold = getThresholdForOperation(thresholds, operationType);
+  const resolvedMasterWeight = Number(
+    masterKeyWeight ?? thresholds?.master_key_weight ?? 0,
+  );
+
+  let callerWeight = 0;
+  if (callerPublicKey === sourcePublicKey) {
+    callerWeight = resolvedMasterWeight;
+  } else {
+    const signer = (signers || []).find(
+      (entry) => (entry?.key ?? entry?.publicKey) === callerPublicKey,
+    );
+    callerWeight = Number(signer?.weight ?? 0);
+  }
+
+  if (callerWeight <= 0) return false;
+  return callerWeight >= requiredThreshold;
+}
+
+export async function isAuthorizedSigner(sourcePublicKey, callerPublicKey, operationType = 'medium') {
+  if (!sourcePublicKey || !callerPublicKey) return false;
   try {
     const account = await withHorizonRetry(() => getHorizonServer().loadAccount(sourcePublicKey));
-    return account.signers.some((signer) => signer.key === callerPublicKey && signer.weight > 0);
+    return isAuthorizedSignerWithWeights({
+      sourcePublicKey,
+      callerPublicKey,
+      signers: account.signers || [],
+      thresholds: account.thresholds || {},
+      masterKeyWeight: account.thresholds?.master_key_weight,
+      operationType,
+    });
   } catch {
     return false;
   }
@@ -50,12 +117,12 @@ function isValidStellarAddress(address) {
   }
 }
 
-export async function authorizePendingTransaction(txId, callerPublicKey) {
+export async function authorizePendingTransaction(txId, callerPublicKey, operationType = 'medium') {
   const pending = await prisma.pendingMultiSigTx.findUnique({ where: { txId } });
   if (!pending) return { pending: null, authorized: false };
   return {
     pending,
-    authorized: await isAuthorizedSigner(pending.sourcePublicKey, callerPublicKey),
+    authorized: await isAuthorizedSigner(pending.sourcePublicKey, callerPublicKey, operationType),
   };
 }
 
