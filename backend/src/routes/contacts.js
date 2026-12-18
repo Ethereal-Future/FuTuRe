@@ -1,5 +1,6 @@
 import express from 'express';
 import { body, param, query } from 'express-validator';
+import * as StellarSDK from '@stellar/stellar-sdk';
 import { validate } from '../middleware/validate.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createPerUserRateLimiter } from '../middleware/rateLimiter.js';
@@ -42,6 +43,20 @@ export const CONTACTS_DEFAULT_PAGE_SIZE = 50;
 const isValidContactAddress = (value) =>
   StellarSDK.StrKey.isValidEd25519PublicKey(value) ||
   StellarSDK.StrKey.isValidMed25519PublicKey(value);
+/**
+ * A contact address must be a checksum-valid Stellar account key:
+ * a standard ed25519 public key (G...) or a SEP-23 muxed account (M...).
+ */
+export const isValidContactAddress = (value) =>
+  typeof value === 'string' &&
+  (StellarSDK.StrKey.isValidEd25519PublicKey(value) ||
+    StellarSDK.StrKey.isValidMed25519PublicKey(value));
+
+const addressRule = (chain) =>
+  chain
+    .trim()
+    .custom(isValidContactAddress)
+    .withMessage('Invalid Stellar address');
 
 router.use(requireAuth);
 
@@ -192,6 +207,7 @@ router.post(
   [
     body('name').trim().notEmpty().withMessage('name is required').isLength({ max: 64 }).withMessage('name too long'),
     body('address').trim().custom(isValidContactAddress).withMessage('Invalid Stellar address'),
+    addressRule(body('address')),
   ],
   validate,
   async (req, res) => {
@@ -221,12 +237,52 @@ router.post(
 );
 
 // PUT /api/accounts/contacts/:id
+/**
+ * @swagger
+ * /api/v1/accounts/contacts/{id}:
+ *   put:
+ *     summary: Rename or re-address one of the authenticated user's contacts
+ *     tags: [Contacts]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [name]
+ *             properties:
+ *               name:
+ *                 type: string
+ *                 maxLength: 64
+ *               address:
+ *                 type: string
+ *                 description: Stellar public key (G...) or muxed account (M...)
+ *     responses:
+ *       200:
+ *         description: Contact updated
+ *       404:
+ *         description: Contact not found
+ *       409:
+ *         description: Contact with this address already exists
+ *       422:
+ *         description: Validation error
+ *       500:
+ *         description: Internal server error
+ */
 router.put(
   '/:id',
   [
     param('id').trim().notEmpty().withMessage('id is required'),
     body('name').trim().notEmpty().withMessage('name is required').isLength({ max: 64 }).withMessage('name too long'),
     body('address').optional().trim().custom(isValidContactAddress).withMessage('Invalid Stellar address'),
+    addressRule(body('address').optional()),
   ],
   validate,
   async (req, res) => {
@@ -242,6 +298,19 @@ router.put(
       if (updated.count === 0) return res.status(404).json({ error: 'Contact not found' });
       const contact = await prisma.contact.findFirst({
         where: { id: req.params.id, userId: user.id },
+
+      const existing = await prisma.contact.findFirst({
+        where: { id: req.params.id, userId: user.id },
+        select: { id: true },
+      });
+      if (!existing) return res.status(404).json({ error: 'Contact not found' });
+
+      const data = { name: req.body.name };
+      if (req.body.address !== undefined) data.address = req.body.address;
+
+      const contact = await prisma.contact.update({
+        where: { id: existing.id },
+        data,
         select: { id: true, name: true, address: true, createdAt: true },
       });
       res.json({ contact });

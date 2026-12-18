@@ -1,5 +1,12 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { StrKey } from '@stellar/stellar-base';
+import { isValidStellarAddress } from '../../utils/validateStellarAddress';
+
+// Same rules as the rest of the app: G... or M... with a valid checksum.
+const isValidDestination = (value) => isValidStellarAddress(value);
+// Issuers are always plain accounts: a muxed address can't issue an asset.
+const isValidIssuer = (value) => StrKey.isValidEd25519PublicKey(value);
 
 export function PaymentOperationForm({ onAdd, publicKey }) {
   const { t } = useTranslation();
@@ -9,6 +16,26 @@ export function PaymentOperationForm({ onAdd, publicKey }) {
   const [issuer, setIssuer] = useState('');
   const [memo, setMemo] = useState('');
   const [error, setError] = useState('');
+  const [destinationError, setDestinationError] = useState('');
+  const [issuerError, setIssuerError] = useState('');
+
+  const destinationInvalid = destinationError !== '';
+  const issuerInvalid = issuerError !== '';
+  const needsIssuer = asset !== 'XLM';
+
+  const checkDestination = (value) => {
+    const trimmed = value.trim();
+    const message = trimmed && !isValidDestination(trimmed) ? t('paymentOperationForm.invalidDestination') : '';
+    setDestinationError(message);
+    return message === '';
+  };
+
+  const checkIssuer = (value) => {
+    const trimmed = value.trim();
+    const message = trimmed && !isValidIssuer(trimmed) ? t('paymentOperationForm.invalidIssuer') : '';
+    setIssuerError(message);
+    return message === '';
+  };
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -19,25 +46,35 @@ export function PaymentOperationForm({ onAdd, publicKey }) {
       return;
     }
 
+    if (!checkDestination(destination)) {
+      setError(t('paymentOperationForm.invalidDestination'));
+      return;
+    }
+
     if (!amount || isNaN(amount) || parseFloat(amount) <= 0) {
       setError(t('paymentOperationForm.amountRequired'));
       return;
     }
 
-    if (asset !== 'XLM' && !issuer) {
+    if (needsIssuer && !issuer) {
       setError(t('paymentOperationForm.issuerRequired'));
       return;
     }
 
-    if (destination === publicKey) {
+    if (needsIssuer && !checkIssuer(issuer)) {
+      setError(t('paymentOperationForm.invalidIssuer'));
+      return;
+    }
+
+    if (destination.trim() === publicKey) {
       setError(t('paymentOperationForm.selfSendError'));
       return;
     }
 
     onAdd({
-      destination,
+      destination: destination.trim(),
       amount: parseFloat(amount).toString(),
-      asset: asset === 'XLM' ? { code: 'XLM' } : { code: asset, issuer },
+      asset: asset === 'XLM' ? { code: 'XLM' } : { code: asset, issuer: issuer.trim() },
       memo: memo || undefined,
     });
 
@@ -46,7 +83,11 @@ export function PaymentOperationForm({ onAdd, publicKey }) {
     setAsset('XLM');
     setIssuer('');
     setMemo('');
+    setDestinationError('');
+    setIssuerError('');
   };
+
+  const submitDisabled = destinationInvalid || (needsIssuer && issuerInvalid);
 
   return (
     <form onSubmit={handleSubmit}>
@@ -63,10 +104,23 @@ export function PaymentOperationForm({ onAdd, publicKey }) {
           id="payment-destination"
           type="text"
           value={destination}
-          onChange={(e) => setDestination(e.target.value)}
+          onChange={(e) => {
+            setDestination(e.target.value);
+            // Re-check on change only once the field has shown an error, so the
+            // user isn't interrupted mid-typing.
+            if (destinationError) checkDestination(e.target.value);
+          }}
+          onBlur={(e) => checkDestination(e.target.value)}
+          aria-invalid={destinationInvalid}
+          aria-describedby={destinationInvalid ? 'payment-destination-error' : undefined}
           placeholder="G..."
           style={{ width: '100%' }}
         />
+        {destinationInvalid && (
+          <p id="payment-destination-error" role="alert" style={{ color: '#ef4444', fontSize: '0.85rem', margin: '4px 0 0' }}>
+            {destinationError}
+          </p>
+        )}
       </div>
 
       <div style={{ marginBottom: 8 }}>
@@ -103,7 +157,7 @@ export function PaymentOperationForm({ onAdd, publicKey }) {
           </select>
         </div>
 
-        {asset !== 'XLM' && (
+        {needsIssuer && (
           <div>
             <label htmlFor="payment-issuer" style={{ display: 'block', marginBottom: 4, fontSize: '0.85rem' }}>
               {t('paymentOperationForm.issuerLabel')}
@@ -112,10 +166,21 @@ export function PaymentOperationForm({ onAdd, publicKey }) {
               id="payment-issuer"
               type="text"
               value={issuer}
-              onChange={(e) => setIssuer(e.target.value)}
+              onChange={(e) => {
+                setIssuer(e.target.value);
+                if (issuerError) checkIssuer(e.target.value);
+              }}
+              onBlur={(e) => checkIssuer(e.target.value)}
+              aria-invalid={issuerInvalid}
+              aria-describedby={issuerInvalid ? 'payment-issuer-error' : undefined}
               placeholder="G..."
               style={{ width: '100%' }}
             />
+            {issuerInvalid && (
+              <p id="payment-issuer-error" role="alert" style={{ color: '#ef4444', fontSize: '0.85rem', margin: '4px 0 0' }}>
+                {issuerError}
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -134,7 +199,7 @@ export function PaymentOperationForm({ onAdd, publicKey }) {
         />
       </div>
 
-      <button type="submit" style={{ width: '100%', marginTop: 8 }}>
+      <button type="submit" disabled={submitDisabled} style={{ width: '100%', marginTop: 8 }}>
         {t('paymentOperationForm.submit')}
       </button>
     </form>
