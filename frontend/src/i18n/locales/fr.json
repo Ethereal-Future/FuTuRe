@@ -337,7 +337,11 @@
     "issuerLabel": "Issuer Account",
     "limitLabel": "Limit (XLM)",
     "limitHint": "Set to 0 to remove trustline",
-    "submit": "Add Trustline Operation"
+    "submit": "Add Trustline Operation",
+    "tooManyDecimals": "Limit must have at most 7 decimal places",
+    "limitAboveMax": "Limit exceeds the maximum trustline limit",
+    "confirmRemove": "This will remove your trustline for {{code}}. Continue?",
+    "confirmRemoveAction": "Confirm removal"
   },
   "paymentOperationForm": {
     "destinationRequired": "Destination account required",
@@ -351,7 +355,9 @@
     "issuerLabel": "Issuer",
     "memoLabel": "Memo (optional)",
     "memoPlaceholder": "Memo text",
-    "submit": "Add Payment Operation"
+    "submit": "Add Payment Operation",
+    "invalidDestination": "Invalid destination account",
+    "invalidIssuer": "Invalid issuer account"
   },
   "adminDashboard": {
     "title": "Admin Dashboard",
