@@ -7,6 +7,8 @@ import { createPerUserRateLimiter } from '../middleware/rateLimiter.js';
 import prisma from '../db/client.js';
 import logger from '../config/logger.js';
 
+import * as StellarSDK from '@stellar/stellar-sdk';
+
 const router = express.Router();
 
 /**
@@ -38,6 +40,9 @@ export const CONTACTS_MAX_PAGE_SIZE = 200;
  */
 export const CONTACTS_DEFAULT_PAGE_SIZE = 50;
 
+const isValidContactAddress = (value) =>
+  StellarSDK.StrKey.isValidEd25519PublicKey(value) ||
+  StellarSDK.StrKey.isValidMed25519PublicKey(value);
 /**
  * A contact address must be a checksum-valid Stellar account key:
  * a standard ed25519 public key (G...) or a SEP-23 muxed account (M...).
@@ -201,6 +206,7 @@ router.post(
   contactCreateLimiter,
   [
     body('name').trim().notEmpty().withMessage('name is required').isLength({ max: 64 }).withMessage('name too long'),
+    body('address').trim().custom(isValidContactAddress).withMessage('Invalid Stellar address'),
     addressRule(body('address')),
   ],
   validate,
@@ -275,6 +281,7 @@ router.put(
   [
     param('id').trim().notEmpty().withMessage('id is required'),
     body('name').trim().notEmpty().withMessage('name is required').isLength({ max: 64 }).withMessage('name too long'),
+    body('address').optional().trim().custom(isValidContactAddress).withMessage('Invalid Stellar address'),
     addressRule(body('address').optional()),
   ],
   validate,
@@ -282,6 +289,15 @@ router.put(
     try {
       const user = await prisma.user.findUnique({ where: { publicKey: req.user.publicKey } });
       if (!user) return res.status(404).json({ error: 'User not found' });
+      const data = { name: req.body.name };
+      if (req.body.address !== undefined) data.address = req.body.address;
+      const updated = await prisma.contact.updateMany({
+        where: { id: req.params.id, userId: user.id },
+        data,
+      });
+      if (updated.count === 0) return res.status(404).json({ error: 'Contact not found' });
+      const contact = await prisma.contact.findFirst({
+        where: { id: req.params.id, userId: user.id },
 
       const existing = await prisma.contact.findFirst({
         where: { id: req.params.id, userId: user.id },
