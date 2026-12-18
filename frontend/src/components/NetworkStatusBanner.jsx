@@ -1,7 +1,27 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { useNetworkStatus } from '../hooks/useNetworkStatus';
 
 const MAX_FEE_KEY = 'maxFeeStroops';
+
+// Latency thresholds (ms). Below GOOD is green, up to WARNING is amber,
+// above that is red. Kept as constants so they're easy to tune per-network.
+const LATENCY_THRESHOLD_GOOD_MS = 200;
+const LATENCY_THRESHOLD_WARNING_MS = 500;
+
+function latencyLevel(latencyMs) {
+  if (latencyMs == null) return 'timeout';
+  if (latencyMs < LATENCY_THRESHOLD_GOOD_MS) return 'good';
+  if (latencyMs <= LATENCY_THRESHOLD_WARNING_MS) return 'warning';
+  return 'critical';
+}
+
+// Isolated so a latency-only update doesn't re-render the rest of the banner.
+const LatencyIndicator = memo(function LatencyIndicator({ latencyMs }) {
+  const level = latencyLevel(latencyMs);
+  const label = level === 'timeout' ? 'Horizon: timeout' : `Horizon: ${latencyMs}ms${level === 'critical' ? ' ⚠️' : ''}`;
+
+  return <span className={`latency-indicator latency-${level}`}>{label}</span>;
+});
 
 function getMaxFeeStroops() {
   const stored = localStorage.getItem(MAX_FEE_KEY);
@@ -11,9 +31,13 @@ function getMaxFeeStroops() {
 /**
  * Dismissible banner shown when the Stellar network is offline, degraded, or fees are surging.
  * Polls /api/stellar/network-status every 30 seconds via useNetworkStatus.
+ *
+ * @param {{status?: object}} props - Optional status override; when omitted the
+ *   hook's polled status is used.
  */
-export function NetworkStatusBanner() {
-  const { status } = useNetworkStatus(30000);
+export function NetworkStatusBanner({ status: statusOverride }) {
+  const { status: polledStatus } = useNetworkStatus(30000);
+  const status = statusOverride ?? polledStatus;
   const [dismissed, setDismissed] = useState(false);
   const [maxFeeInput, setMaxFeeInput] = useState(() => {
     const stored = getMaxFeeStroops();
@@ -95,6 +119,7 @@ export function NetworkStatusBanner() {
         </button>
       </div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.85rem' }}>
+        <LatencyIndicator latencyMs={status.latencyMs ?? null} />
         <button
           type="button"
           onClick={() => setShowFeeSettings((s) => !s)}

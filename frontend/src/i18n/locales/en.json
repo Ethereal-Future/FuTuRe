@@ -338,14 +338,20 @@
     "assetCodeLabel": "Asset Code",
     "issuerLabel": "Issuer Account",
     "limitLabel": "Limit (XLM)",
-    "limitHint": "Set to 0 to remove trustline",
-    "submit": "Add Trustline Operation"
+    "limitHint": "Leave empty for the maximum limit; enter 0 to remove the trustline",
+    "submit": "Add Trustline Operation",
+    "tooManyDecimals": "Limit must have at most 7 decimal places",
+    "limitAboveMax": "Limit exceeds the maximum trustline limit",
+    "confirmRemove": "This will remove your trustline for {{code}}. Continue?",
+    "confirmRemoveAction": "Confirm removal"
   },
   "paymentOperationForm": {
     "destinationRequired": "Destination account required",
     "amountRequired": "Valid amount required",
     "issuerRequired": "Issuer required for non-XLM assets",
     "selfSendError": "Cannot send to your own account",
+    "invalidDestination": "Invalid destination account",
+    "invalidIssuer": "Invalid issuer account",
     "destinationLabel": "Destination Account",
     "amountLabel": "Amount",
     "assetLabel": "Asset",
