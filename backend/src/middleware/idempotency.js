@@ -6,9 +6,8 @@ import { incrementCounter } from '../monitoring/metrics.js';
 
 const IDEMPOTENCY_TTL = 24 * 60 * 60; // 24 hours in seconds
 const IN_PROGRESS_TTL = 30; // seconds a claim is held while the handler runs
-const UNCERTAIN_TTL = 60; // seconds an ambiguous upstream failure is remembered
 const POLL_INTERVAL_MS = 200;
-const POLL_TIMEOUT_MS = 5000;
+const POLL_TIMEOUT_MS = 10000; // bounded wait for concurrent duplicate requests
 
 const redisBackend = createRedisBackend(process.env.REDIS_URL);
 
@@ -17,7 +16,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * Poll the cache key while a concurrent request holds the claim, until it
  * either resolves to a final response, turns out to be for a different
- * request body, or the poll window times out.
+ * request body, or the poll window times out. The in-progress claim's TTL is
+ * enforced on every iteration so an abandoned lock cannot block duplicates
+ * indefinitely.
  */
 async function waitForResult(cacheKey, bodyHash) {
   const deadline = Date.now() + POLL_TIMEOUT_MS;
@@ -32,11 +33,22 @@ async function waitForResult(cacheKey, bodyHash) {
       if (cached.status !== 'in-progress') {
         return { response: cached };
       }
+
+      // Enforce the lock TTL: if the in-progress claim has outlived its
+      // allowed lifetime, treat it as abandoned and clear it.
+      const claimedAt = cached.claimedAt ?? cached.createdAt;
+      if (typeof claimedAt === 'number' && Date.now() - claimedAt > IN_PROGRESS_TTL * 1000) {
+        await redisBackend.delete(cacheKey).catch(() => {});
+        return { stale: true };
+      }
     }
 
     await sleep(POLL_INTERVAL_MS);
   }
 
+  // Deadline elapsed while the claim is still held: expire the stale lock so
+  // the client can retry later instead of hanging.
+  await redisBackend.delete(cacheKey).catch(() => {});
   return { timedOut: true };
 }
 
@@ -76,7 +88,11 @@ export const idempotencyMiddleware = async (req, res, next) => {
   const bodyHash = crypto.createHash('sha256').update(canonicalJson(req.body)).digest('hex');
 
   try {
-    const claimed = await redisBackend.setNX(cacheKey, { bodyHash, status: 'in-progress' }, IN_PROGRESS_TTL);
+    const claimed = await redisBackend.setNX(
+      cacheKey,
+      { bodyHash, status: 'in-progress', claimedAt: Date.now() },
+      IN_PROGRESS_TTL
+    );
 
     if (!claimed) {
       const outcome = await waitForResult(cacheKey, bodyHash);
@@ -84,8 +100,13 @@ export const idempotencyMiddleware = async (req, res, next) => {
       if (outcome.mismatch) {
         return res.status(422).json({ error: 'Idempotency-Key used with different request body' });
       }
-      if (outcome.timedOut) {
-        return res.status(409).json({ error: 'A request with this Idempotency-Key is still being processed' });
+      if (outcome.timedOut || outcome.stale) {
+        res.set('Retry-After', String(Math.ceil(POLL_TIMEOUT_MS / 1000)));
+        return res.status(409).json({
+          error: 'IDEMPOTENCY_IN_PROGRESS',
+          code: 'IDEMPOTENCY_IN_PROGRESS',
+          retryAfter: Math.ceil(POLL_TIMEOUT_MS / 1000),
+        });
       }
       return res.status(outcome.response.statusCode).json(outcome.response.response);
     }
@@ -102,24 +123,13 @@ export const idempotencyMiddleware = async (req, res, next) => {
           .catch((error) => {
             logger.warn({ err: error?.message, idempotencyKey }, 'Failed to persist idempotent response to cache');
           });
-      } else if (statusCode >= 400 && statusCode < 500) {
-        // Unambiguous client-side error: no on-chain transaction could have
-        // been generated, so release the claim to allow an immediate retry.
-        redisBackend.delete(cacheKey).catch((error) => {
-          logger.warn({ err: error?.message, idempotencyKey }, 'Failed to release idempotency claim after client error response');
-        });
       } else {
-        // 5xx / upstream failures (e.g. Horizon 504 timeouts, connection
-        // resets) are ambiguous: the transaction may already have reached the
-        // ledger. Keep the claim as 'failed' with a short TTL instead of
-        // deleting it, so an immediate retry with the same Idempotency-Key
-        // cannot trigger a duplicate submission.
-        const errorCode = data?.code || data?.error || 'upstream_error';
-        redisBackend
-          .set(cacheKey, { bodyHash, status: 'failed', statusCode, errorCode, response: data }, UNCERTAIN_TTL)
-          .catch((error) => {
-            logger.warn({ err: error?.message, idempotencyKey }, 'Failed to persist uncertain idempotency state after upstream error');
-          });
+        // 4xx client errors and 5xx server errors are not cached: release the
+        // in-flight claim so a retry with the same Idempotency-Key re-executes
+        // the handler instead of replaying a stored error forever.
+        redisBackend.delete(cacheKey).catch((error) => {
+          logger.warn({ err: error?.message, idempotencyKey }, 'Failed to release idempotency claim after error response');
+        });
       }
 
       return originalJson(data);
