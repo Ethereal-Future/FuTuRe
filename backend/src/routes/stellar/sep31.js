@@ -1,12 +1,32 @@
 import express from 'express';
 import { body, query, param } from 'express-validator';
 import { validate } from '../../middleware/validate.js';
-import {
+import * as sep31Service from '../../services/sep31.js';
+
+const {
   discoverReceivingAnchor,
   getAnchorInfo,
   createCrossBorderTransaction,
   getTransactionStatus,
-} from '../../services/sep31.js';
+} = sep31Service;
+
+// The service is the source of truth for terminal statuses. The local fallback
+// keeps the route usable with lightweight service mocks in unit tests.
+const FALLBACK_TERMINAL_SEP31_STATUSES = new Set([
+  'completed',
+  'error',
+  'expired',
+  'refunded',
+  'rejected',
+]);
+
+function isTerminalSep31Status(status) {
+  if (typeof sep31Service.isTerminalStatus === 'function') {
+    return sep31Service.isTerminalStatus(status);
+  }
+  const statuses = sep31Service.TERMINAL_SEP31_STATUSES ?? FALLBACK_TERMINAL_SEP31_STATUSES;
+  return statuses.has(String(status || '').toLowerCase());
+}
 
 const router = express.Router();
 
@@ -145,7 +165,7 @@ router.post(
  *           type: string
  *     responses:
  *       200:
- *         description: The anchor's current transaction status
+ *         description: The anchor's current transaction status plus a `terminal` flag derived from the shared SEP-31 status set
  *       400:
  *         description: Validation error
  *       502:
@@ -161,7 +181,8 @@ router.get(
   async (req, res) => {
     try {
       const transaction = await getTransactionStatus(req.query.anchorUrl, req.params.id);
-      res.json(transaction);
+      const terminal = isTerminalSep31Status(transaction?.status);
+      res.json({ ...transaction, terminal, terminalState: terminal });
     } catch (error) {
       sendServiceError(res, error, 'Failed to fetch SEP-0031 transaction status');
     }

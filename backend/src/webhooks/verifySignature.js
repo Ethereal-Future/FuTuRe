@@ -1,12 +1,46 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 import logger from '../config/logger.js';
 
+const EXPECTED_SIGNATURE_BYTES = 32; // HMAC-SHA256 output length
+
+/**
+ * Decode an expected-length signature from hex or base64.
+ * `Buffer.from(value, 'hex'|'base64')` is lenient, so the input is validated
+ * first — malformed encodings return null instead of a silently truncated
+ * buffer (#1813).
+ * @param {string} value
+ * @returns {Buffer|null}
+ */
+function decodeSignature(value) {
+  if (typeof value !== 'string' || value.length === 0) return null;
+
+  const candidates = [];
+
+  if (/^[0-9a-fA-F]+$/.test(value) && value.length % 2 === 0) {
+    candidates.push(Buffer.from(value, 'hex'));
+  }
+
+  // Accept standard and URL-safe base64, with or without padding.
+  const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  if (/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(padded)) {
+    const buffer = Buffer.from(padded, 'base64');
+    const canonical = buffer.toString('base64');
+    if (canonical === padded || canonical.replace(/=+$/, '') === normalized) {
+      candidates.push(buffer);
+    }
+  }
+
+  return candidates.find((buffer) => buffer.length === EXPECTED_SIGNATURE_BYTES) ?? null;
+}
+
 /**
  * Verify an HMAC-SHA256 signature from an incoming webhook request.
- * Uses timingSafeEqual to prevent timing attacks.
+ * Both values are decoded to equal-length buffers and compared with
+ * `timingSafeEqual` to avoid leaking timing information (#1813).
  *
- * @param {Buffer} rawBody - Raw request body buffer (before JSON parsing)
- * @param {string} signature - Signature from the request header (hex string)
+ * @param {Buffer|string} rawBody - Raw request body (before JSON parsing)
+ * @param {string} signature - Signature header (hex or base64, optional `sha256=` prefix)
  * @param {string} secret - The shared signing secret
  * @returns {boolean}
  */
@@ -14,15 +48,16 @@ export function verifyHmacSignature(rawBody, signature, secret) {
   if (!signature || !secret) return false;
 
   // Normalize the header: strip an optional "sha256=" prefix and trim whitespace.
-  const receivedSignature = String(signature).replace(/^sha256=/, '').trim();
-  const expectedSignature = createHmac('sha256', secret).update(rawBody).digest('hex');
+  const receivedSignature = String(signature).replace(/^sha256=/i, '').trim();
+  const receivedBuf = decodeSignature(receivedSignature);
+  if (!receivedBuf) return false;
 
-  // Reject malformed headers safely before any buffer comparison.
-  if (receivedSignature.length !== expectedSignature.length) return false;
-  if (!/^[0-9a-f]+$/i.test(receivedSignature)) return false;
-
-  const expectedBuf = Buffer.from(expectedSignature, 'hex');
-  const receivedBuf = Buffer.from(receivedSignature, 'hex');
+  let expectedBuf;
+  try {
+    expectedBuf = createHmac('sha256', secret).update(rawBody).digest();
+  } catch {
+    return false;
+  }
 
   // Guard against length mismatches to avoid timingSafeEqual range exceptions.
   if (expectedBuf.length !== receivedBuf.length) return false;

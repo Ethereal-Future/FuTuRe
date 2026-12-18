@@ -9,6 +9,7 @@ import {
   getPathPaymentAnalytics,
   recordPathPaymentAnalytic,
   validateSlippageTolerance,
+  SlippageToleranceError,
 } from '../services/pathPayment.js';
 import { validate, rules } from '../middleware/validate.js';
 import { idempotencyMiddleware } from '../middleware/idempotency.js';
@@ -44,11 +45,35 @@ const amountField = (field) =>
       return true;
     });
 
-// ISSUE-045: slippageTolerancePercent — required on send endpoints, default 0.5%
-const slippageField = body('slippageTolerancePercent')
-  .optional()
-  .isFloat({ gt: 0, max: 5 })
-  .withMessage('slippageTolerancePercent must be a positive number between 0 and 5 (default: 0.5)');
+// ISSUE-1810: validate slippage in the service layer so callers get one typed
+// error (mapped to HTTP 400) rather than express-validator's generic 422.
+function validateSlippageRequestBody(req, res, next) {
+  if (req.body?.slippageTolerancePercent === undefined) return next();
+
+  try {
+    req.body.slippageTolerancePercent = validateSlippageTolerance(
+      req.body.slippageTolerancePercent,
+    );
+    return next();
+  } catch (error) {
+    return res.status(error.status || 400).json({
+      error: error.message,
+      code: error.code,
+      field: error.field,
+    });
+  }
+}
+
+function sendPathPaymentError(res, error) {
+  if (error instanceof SlippageToleranceError || error?.status === 400) {
+    return res.status(error.status || 400).json({
+      error: error.message,
+      code: error.code,
+      field: error.field,
+    });
+  }
+  return res.status(500).json({ error: error.message });
+}
 
 // Find paths (strict-send)
 router.post(
@@ -130,6 +155,8 @@ router.post(
  *     responses:
  *       200:
  *         description: Path payment result
+ *       400:
+ *         description: Invalid slippageTolerancePercent or other validation error
  *       422:
  *         description: Validation error
  *       500:
@@ -147,7 +174,7 @@ router.post(
   assetField('sendAsset'),
   amountField('sendAmount'),
   assetField('destAsset'),
-  slippageField,
+  validateSlippageRequestBody,
   validate,
   async (req, res) => {
     try {
@@ -170,7 +197,7 @@ router.post(
         sendAmount: req.body.sendAmount,
         success: false,
       });
-      res.status(500).json({ error: err.message });
+      sendPathPaymentError(res, err);
     }
   },
 );
@@ -191,6 +218,8 @@ router.post(
  *     responses:
  *       200:
  *         description: Path payment result including sendMax and quotedSourceAmount
+ *       400:
+ *         description: Invalid slippageTolerancePercent
  *       422:
  *         description: Validation error
  *       500:
@@ -208,7 +237,7 @@ router.post(
   assetField('sendAsset'),
   assetField('destAsset'),
   amountField('destAmount'),
-  slippageField,
+  validateSlippageRequestBody,
   validate,
   async (req, res) => {
     try {
@@ -238,7 +267,7 @@ router.post(
         sendAmount: req.body.destAmount,
         success: false,
       });
-      res.status(500).json({ error: err.message });
+      sendPathPaymentError(res, err);
     }
   },
 );

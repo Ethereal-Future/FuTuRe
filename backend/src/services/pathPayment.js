@@ -13,6 +13,9 @@
  *              Paths containing unverified intermediate assets are pruned via
  *              the asset-registry.  When multiple paths are within 0.1% of the
  *              best rate the path with fewer hops is preferred.
+ *
+ *   ISSUE-1810: Slippage validation rejects non-number, NaN/Infinity, negative,
+ *              and >5% values with a typed error that routes map to HTTP 400.
  */
 
 import * as StellarSDK from '@stellar/stellar-sdk';
@@ -52,6 +55,22 @@ const DEFAULT_SLIPPAGE_PCT = 0.5;
  */
 const MAX_SLIPPAGE_PCT = 5.0;
 
+/**
+ * Typed validation error thrown for unsafe slippage tolerance values.
+ * Routes can map `status` to an HTTP 400 response without inspecting messages.
+ */
+export class SlippageToleranceError extends Error {
+  constructor(message, value) {
+    super(message);
+    this.name = 'SlippageToleranceError';
+    this.code = 'VALIDATION_INVALID_INPUT';
+    this.field = 'slippageTolerancePercent';
+    this.value = value;
+    this.status = 400;
+    this.statusCode = 400;
+  }
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function isTestnet() {
@@ -72,21 +91,26 @@ function toAsset(code, issuer) {
 // ── Slippage validation (ISSUE-045) ──────────────────────────────────────────
 
 /**
- * Validate and normalise a slippage tolerance percentage.
- * @param {number|string|undefined} value - Caller-supplied percentage, e.g. 0.5
- * @returns {number} Validated percentage in the range (0, MAX_SLIPPAGE_PCT]
- * @throws {Error} If the value is out of the acceptable range
+ * Validate a slippage tolerance percentage.
+ * Only actual numbers are accepted — string values are deliberately rejected so
+ * that coercion cannot turn input such as "5abc" into a valid tolerance.
+ * @param {number|undefined} value - Caller-supplied percentage, e.g. 0.5
+ * @returns {number} Validated percentage in the range [0, MAX_SLIPPAGE_PCT]
+ * @throws {SlippageToleranceError} If the value is missing, non-numeric, or out of range
  */
 export function validateSlippageTolerance(value) {
-  const pct = value === undefined || value === null ? DEFAULT_SLIPPAGE_PCT : parseFloat(value);
-  if (!Number.isFinite(pct) || pct <= 0) {
-    throw new Error(
-      `slippageTolerancePercent must be a positive number (received: ${value})`
+  const pct = value === undefined || value === null ? DEFAULT_SLIPPAGE_PCT : value;
+
+  if (typeof pct !== 'number' || !Number.isFinite(pct)) {
+    throw new SlippageToleranceError(
+      'slippageTolerancePercent must be a finite number',
+      value,
     );
   }
-  if (pct > MAX_SLIPPAGE_PCT) {
-    throw new Error(
-      `slippageTolerancePercent exceeds the maximum of ${MAX_SLIPPAGE_PCT}% (received: ${pct}%)`
+  if (pct < 0 || pct > MAX_SLIPPAGE_PCT) {
+    throw new SlippageToleranceError(
+      `slippageTolerancePercent must be between 0 and ${MAX_SLIPPAGE_PCT}%`,
+      value,
     );
   }
   return pct;
