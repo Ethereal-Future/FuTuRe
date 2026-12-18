@@ -155,21 +155,29 @@ export function getHorizonTimeout() {
  * Run a Horizon call with a timeout and circuit breaker.  Throws a 504-tagged
  * error on timeout, or a 503-tagged error when the circuit is open.
  * @template T
- * @param {() => Promise<T>} fn
+ * @param {(signal?: AbortSignal) => Promise<T>} fn
  * @returns {Promise<T>}
  */
 export async function withHorizonTimeout(fn) {
   const ms = getHorizonTimeout();
-  return stellarInteractiveBreaker.call(() => {
+  return stellarInteractiveBreaker.call(async () => {
+    const controller = new AbortController();
     let timer;
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => {
         const err = new Error('Horizon request timed out');
         err.isTimeout = true;
+        err.status = 504;
+        err.statusCode = 504;
+        controller.abort(err);
         reject(err);
       }, ms);
     });
-    return Promise.race([fn(), timeout]).finally(() => clearTimeout(timer));
+    try {
+      return await Promise.race([Promise.resolve().then(() => fn(controller.signal)), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
   });
 }
 

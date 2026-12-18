@@ -53,6 +53,36 @@ function isValidStellarAddress(address) {
 export async function authorizePendingTransaction(txId, callerPublicKey) {
   const pending = await prisma.pendingMultiSigTx.findUnique({ where: { txId } });
   if (!pending) return { pending: null, authorized: false };
+
+  // Bind the stored envelope to the recorded transaction hash before signing
+  // (#1817). A tampered or corrupted envelope must never be signed under the
+  // original approval.
+  const networkPassphrase = getNetworkPassphrase();
+  let recomputedHash;
+  try {
+    recomputedHash = Buffer.from(parseTransactionXdr(pending.txXdr, networkPassphrase).hash()).toString('hex');
+  } catch (error) {
+    logger.error('multiSig.authorizePendingTransaction.hashMismatch', {
+      txId,
+      recordedTxHash: pending.txHash ?? null,
+      recomputedTxHash: null,
+      reason: 'unparseable_envelope',
+      error: error.message,
+    });
+    return { pending: null, authorized: false };
+  }
+
+  const recordedHash = pending.txHash ? Buffer.from(pending.txHash, 'hex').toString('hex') : null;
+  if (recordedHash && recordedHash !== recomputedHash) {
+    logger.error('multiSig.authorizePendingTransaction.hashMismatch', {
+      txId,
+      recordedTxHash: recordedHash,
+      recomputedTxHash: recomputedHash,
+      reason: 'hash_mismatch',
+    });
+    return { pending: null, authorized: false };
+  }
+
   return {
     pending,
     authorized: await isAuthorizedSigner(pending.sourcePublicKey, callerPublicKey),
