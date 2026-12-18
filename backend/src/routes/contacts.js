@@ -6,6 +6,8 @@ import { createPerUserRateLimiter } from '../middleware/rateLimiter.js';
 import prisma from '../db/client.js';
 import logger from '../config/logger.js';
 
+import * as StellarSDK from '@stellar/stellar-sdk';
+
 const router = express.Router();
 
 /**
@@ -37,7 +39,9 @@ export const CONTACTS_MAX_PAGE_SIZE = 200;
  */
 export const CONTACTS_DEFAULT_PAGE_SIZE = 50;
 
-const STELLAR_PUBLIC_KEY = /^G[A-Z2-7]{55}$/;
+const isValidContactAddress = (value) =>
+  StellarSDK.StrKey.isValidEd25519PublicKey(value) ||
+  StellarSDK.StrKey.isValidMed25519PublicKey(value);
 
 router.use(requireAuth);
 
@@ -187,7 +191,7 @@ router.post(
   contactCreateLimiter,
   [
     body('name').trim().notEmpty().withMessage('name is required').isLength({ max: 64 }).withMessage('name too long'),
-    body('address').trim().matches(STELLAR_PUBLIC_KEY).withMessage('Invalid Stellar address'),
+    body('address').trim().custom(isValidContactAddress).withMessage('Invalid Stellar address'),
   ],
   validate,
   async (req, res) => {
@@ -212,6 +216,39 @@ router.post(
       if (err.code === 'P2002') return res.status(409).json({ error: 'Contact with this address already exists' });
       logger.error('contacts.create.failed', { error: err.message });
       res.status(500).json({ error: 'Failed to create contact' });
+    }
+  }
+);
+
+// PUT /api/accounts/contacts/:id
+router.put(
+  '/:id',
+  [
+    param('id').trim().notEmpty().withMessage('id is required'),
+    body('name').trim().notEmpty().withMessage('name is required').isLength({ max: 64 }).withMessage('name too long'),
+    body('address').optional().trim().custom(isValidContactAddress).withMessage('Invalid Stellar address'),
+  ],
+  validate,
+  async (req, res) => {
+    try {
+      const user = await prisma.user.findUnique({ where: { publicKey: req.user.publicKey } });
+      if (!user) return res.status(404).json({ error: 'User not found' });
+      const data = { name: req.body.name };
+      if (req.body.address !== undefined) data.address = req.body.address;
+      const updated = await prisma.contact.updateMany({
+        where: { id: req.params.id, userId: user.id },
+        data,
+      });
+      if (updated.count === 0) return res.status(404).json({ error: 'Contact not found' });
+      const contact = await prisma.contact.findFirst({
+        where: { id: req.params.id, userId: user.id },
+        select: { id: true, name: true, address: true, createdAt: true },
+      });
+      res.json({ contact });
+    } catch (err) {
+      if (err.code === 'P2002') return res.status(409).json({ error: 'Contact with this address already exists' });
+      logger.error('contacts.update.failed', { error: err.message });
+      res.status(500).json({ error: 'Failed to update contact' });
     }
   }
 );
