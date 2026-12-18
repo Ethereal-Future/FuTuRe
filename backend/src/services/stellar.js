@@ -72,6 +72,134 @@ function isBadSequenceError(err) {
 }
 
 /**
+ * Explicit classification table for Horizon submission errors.
+ * - 'fail-fast': the transaction cannot succeed until on-chain state changes;
+ *   never retried automatically.
+ * - 'sequence-refresh': retried exactly once after refreshing the account
+ *   sequence number.
+ * - 'transient': network/timeout/surge conditions; retried with backoff.
+ */
+export const HORIZON_ERROR_CLASSIFICATION = Object.freeze({
+  // Fail-fast: deterministic failures that retries cannot fix.
+  op_underfunded: 'fail-fast',
+  op_malformed: 'fail-fast',
+  op_bad_auth: 'fail-fast',
+  op_no_source_account: 'fail-fast',
+  op_no_destination: 'fail-fast',
+  op_not_supported: 'fail-fast',
+  op_too_many_subentries: 'fail-fast',
+  op_low_reserve: 'fail-fast',
+  op_line_full: 'fail-fast',
+  op_no_trust: 'fail-fast',
+  op_no_issuer: 'fail-fast',
+  op_src_no_trust: 'fail-fast',
+  op_src_not_authorized: 'fail-fast',
+  op_not_authorized: 'fail-fast',
+  op_cross_self: 'fail-fast',
+  op_sell_no_trust: 'fail-fast',
+  op_buy_no_trust: 'fail-fast',
+  op_under_dest_min: 'fail-fast',
+  op_too_few_offers: 'fail-fast',
+  op_cant_buy: 'fail-fast',
+  op_cant_sell: 'fail-fast',
+  op_offer_not_found: 'fail-fast',
+  op_immutable_set: 'fail-fast',
+  op_already_exists: 'fail-fast',
+  op_invalid_limit: 'fail-fast',
+  op_bad_price: 'fail-fast',
+  op_bad_amount: 'fail-fast',
+  op_bad_asset: 'fail-fast',
+  op_bad_signer: 'fail-fast',
+  op_bad_flags: 'fail-fast',
+  op_bad_seq: 'fail-fast',
+  tx_bad_auth: 'fail-fast',
+  tx_bad_auth_extra: 'fail-fast',
+  tx_insufficient_balance: 'fail-fast',
+  tx_insufficient_fee: 'fail-fast',
+  tx_malformed: 'fail-fast',
+  tx_too_early: 'fail-fast',
+  tx_too_late: 'fail-fast',
+  tx_missing_operation: 'fail-fast',
+  tx_not_supported: 'fail-fast',
+  tx_fee_bump_inner_failed: 'fail-fast',
+  tx_fee_bump_inner_transaction: 'fail-fast',
+  tx_no_account: 'fail-fast',
+  tx_no_source_account: 'fail-fast',
+  tx_internal_error: 'fail-fast',
+  // Sequence refresh: refresh the sequence number and retry exactly once.
+  tx_bad_seq: 'sequence-refresh',
+  // Transient: retry with backoff.
+  tx_too_late_retry: 'transient',
+  timeout: 'transient',
+  ECONNREFUSED: 'transient',
+  ENOTFOUND: 'transient',
+  ETIMEDOUT: 'transient',
+  ECONNRESET: 'transient',
+  EAI_AGAIN: 'transient',
+});
+
+/**
+ * Extract the most specific Horizon result code from an error, if present.
+ * @param {Error} err
+ * @returns {string|null}
+ */
+export function extractHorizonErrorCode(err) {
+  const resultCodes =
+    err?.response?.data?.extras?.result_codes ?? err?.data?.extras?.result_codes;
+  if (resultCodes) {
+    if (Array.isArray(resultCodes.operations) && resultCodes.operations.length > 0) {
+      return resultCodes.operations[0];
+    }
+    if (resultCodes.transaction) return resultCodes.transaction;
+  }
+  const message = String(err?.message ?? '');
+  for (const code of Object.keys(HORIZON_ERROR_CLASSIFICATION)) {
+    if (message.includes(code)) return code;
+  }
+  return null;
+}
+
+/**
+ * Classify a Horizon error using the explicit classification table.
+ * @param {Error} err
+ * @returns {'fail-fast'|'sequence-refresh'|'transient'}
+ */
+export function classifyHorizonError(err) {
+  const code = extractHorizonErrorCode(err);
+  if (code && HORIZON_ERROR_CLASSIFICATION[code]) {
+    return HORIZON_ERROR_CLASSIFICATION[code];
+  }
+  if (err?.isTimeout) return 'transient';
+  if (err?.code && HORIZON_ERROR_CLASSIFICATION[err.code]) {
+    return HORIZON_ERROR_CLASSIFICATION[err.code];
+  }
+  const status = err?.response?.status ?? err?.status;
+  if (status === 429 || status === 502 || status === 503 || status === 504 || status === 520 || (status >= 500 && status < 600)) {
+    return 'transient';
+  }
+  return 'fail-fast';
+}
+
+// Counter tracking how many times a fee bump was clamped to the configured cap.
+let feeBumpClampCount = 0;
+
+/**
+ * Return the number of times wrapWithFeeBump clamped the fee to the configured cap.
+ * @returns {number}
+ */
+export function getFeeBumpClampCount() {
+  return feeBumpClampCount;
+}
+
+/**
+ * Reset the fee-bump clamp counter (intended for tests).
+ * @returns {void}
+ */
+export function resetFeeBumpClampCount() {
+  feeBumpClampCount = 0;
+}
+
+/**
  * Fee Bump Transaction
  * A fee bump allows a third-party sponsor (e.g. the platform account) to pay the
  * transaction fee on behalf of the source account. This is useful when users have
@@ -92,7 +220,33 @@ export function wrapWithFeeBump(innerTx, feeAccountSecret) {
 
   const multiplier = parseInt(process.env.FEE_BUMP_MULTIPLIER ?? '10', 10);
   const minFee = parseInt(process.env.MIN_FEE_STROOPS ?? String(StellarSDK.BASE_FEE), 10);
-  const maxFee = parseInt(process.env.MAX_FEE_BUMP_STROOPS ?? process.env.MAX_FEE_STROOPS ?? '100000', 10);
+  const maxFeePerOp = parseInt(
+    process.env.MAX_FEE_BUMP_STROOPS ?? process.env.MAX_FEE_STROOPS ?? '100000',
+    10,
+  );
+
+  // The configured cap is a per-operation maximum; scale it by the number of
+  // operations in the inner transaction so multi-op transactions are bounded
+  // proportionally while single-op transactions never exceed the cap.
+  const operationCount = Math.max(1, innerTx?.operations?.length ?? 1);
+  const maxFee = maxFeePerOp * operationCount;
+
+  // Reject wrapping outright when the inner transaction's own fee already
+  // exceeds the configured cap — clamping would silently underpay it.
+  const innerFee = parseInt(String(innerTx?.fee ?? '0'), 10);
+  if (Number.isFinite(innerFee) && innerFee > maxFee) {
+    const err = new Error(
+      `Inner transaction fee (${innerFee} stroops) exceeds configured maximum fee bump cap (${maxFee} stroops)`,
+    );
+    err.code = 'FEE_BUMP_CAP_EXCEEDED';
+    logger.warn('stellar.wrapWithFeeBump.innerFeeExceedsCap', {
+      innerFee,
+      maxFee,
+      maxFeePerOp,
+      operationCount,
+    });
+    throw err;
+  }
 
   let surgeFee = 0;
   try {
@@ -107,7 +261,19 @@ export function wrapWithFeeBump(innerTx, feeAccountSecret) {
 
   const baseConfiguredFee = StellarSDK.BASE_FEE * multiplier;
   const calculatedFee = Math.max(surgeFee, baseConfiguredFee, minFee);
-  const finalFee = Math.min(calculatedFee, maxFee);
+  const clamped = calculatedFee > maxFee;
+  const finalFee = clamped ? maxFee : calculatedFee;
+
+  if (clamped) {
+    feeBumpClampCount += 1;
+    logger.warn('stellar.wrapWithFeeBump.feeClamped', {
+      calculatedFee,
+      maxFee,
+      maxFeePerOp,
+      operationCount,
+      clampCount: feeBumpClampCount,
+    });
+  }
 
   logger.info('stellar.wrapWithFeeBump.feeDetermined', {
     multiplier,
@@ -115,7 +281,10 @@ export function wrapWithFeeBump(innerTx, feeAccountSecret) {
     surgeFee,
     minFee,
     maxFee,
+    maxFeePerOp,
+    operationCount,
     finalFee,
+    clamped,
   });
 
   const feeBumpTx = StellarSDK.TransactionBuilder.buildFeeBumpTransaction(
@@ -186,17 +355,7 @@ const HORIZON_RETRY_BACKOFFS = [500, 1000, 2000];
 function isTransientHorizonError(err) {
   const status = err?.response?.status ?? err?.status;
   if (status === 400 || status === 401 || status === 403 || status === 404 || status === 409) return false;
-  if (status === 429 || status === 502 || status === 503 || status === 504 || status === 520 || (status >= 500 && status < 600)) return true;
-  if (err.isTimeout) return true;
-  const code = err?.code;
-  if (
-    code === 'ECONNREFUSED' ||
-    code === 'ENOTFOUND' ||
-    code === 'ETIMEDOUT' ||
-    code === 'ECONNRESET'
-  )
-    return true;
-  return false;
+  return classifyHorizonError(err) === 'transient';
 }
 
 /**
@@ -216,7 +375,14 @@ export async function withHorizonRetry(fn, txHash = null) {
       return result;
     } catch (err) {
       lastErr = err;
-      if (!isTransientHorizonError(err) || attempt === HORIZON_RETRY_BACKOFFS.length) {
+      const classification = classifyHorizonError(err);
+      // Sequence errors are handled by the caller's single refresh-and-retry
+      // path; never retry them with generic backoff here.
+      if (classification === 'sequence-refresh') {
+        recordHorizonCall(true);
+        throw err;
+      }
+      if (classification !== 'transient' || attempt === HORIZON_RETRY_BACKOFFS.length) {
         recordHorizonCall(true);
         throw err;
       }
@@ -610,7 +776,7 @@ export async function sendPayment(
       usedFeeBump = sequenceResult.feeBumpApplied;
       break;
     } catch (err) {
-      if (attempt === 0 && isBadSequenceError(err)) {
+      if (attempt === 0 && classifyHorizonError(err) === 'sequence-refresh') {
         sequenceManager.clear(sourcePublicKey);
         logger.warn('stellar.sendPayment.badSequenceResync', {
           source: sourcePublicKey,
@@ -1558,4 +1724,40 @@ export async function buildUnsignedXdr(
 
 export function getInteractiveCircuitBreakerState() {
   return stellarInteractiveBreaker.getState();
+}
+
+/**
+ * Table-driven test for Horizon error classification (#1823).
+ * Verifies fail-fast, sequence-refresh, and transient categories.
+ */
+export function __testHorizonErrorClassification() {
+  const cases = [
+    // Fail-fast: funding and malformed operations must never be retried.
+    { name: 'op_underfunded', err: { response: { status: 400, data: { extras: { result_codes: { operations: ['op_underfunded'] } } } } }, expected: 'fail-fast' },
+    { name: 'op_malformed', err: { response: { status: 400, data: { extras: { result_codes: { operations: ['op_malformed'] } } } } }, expected: 'fail-fast' },
+    { name: 'tx_bad_auth', err: { response: { status: 400, data: { extras: { result_codes: { transaction: 'tx_bad_auth' } } } } }, expected: 'fail-fast' },
+    { name: 'tx_malformed', err: { response: { status: 400, data: { extras: { result_codes: { transaction: 'tx_malformed' } } } } }, expected: 'fail-fast' },
+    { name: 'tx_insufficient_balance', err: { response: { status: 400, data: { extras: { result_codes: { transaction: 'tx_insufficient_balance' } } } } }, expected: 'fail-fast' },
+    { name: 'http_400', err: { response: { status: 400 } }, expected: 'fail-fast' },
+    { name: 'http_404', err: { response: { status: 404 } }, expected: 'fail-fast' },
+    // Sequence refresh: exactly one refresh-and-retry.
+    { name: 'tx_bad_seq', err: { response: { status: 400, data: { extras: { result_codes: { transaction: 'tx_bad_seq' } } } } }, expected: 'sequence-refresh' },
+    { name: 'tx_bad_seq_message', err: { message: 'Transaction failed: tx_bad_seq' }, expected: 'sequence-refresh' },
+    // Transient: network/timeout/surge conditions.
+    { name: 'http_429', err: { response: { status: 429 } }, expected: 'transient' },
+    { name: 'http_503', err: { response: { status: 503 } }, expected: 'transient' },
+    { name: 'http_504', err: { response: { status: 504 } }, expected: 'transient' },
+    { name: 'timeout_flag', err: { isTimeout: true }, expected: 'transient' },
+    { name: 'ECONNREFUSED', err: { code: 'ECONNREFUSED' }, expected: 'transient' },
+    { name: 'ETIMEDOUT', err: { code: 'ETIMEDOUT' }, expected: 'transient' },
+    { name: 'ECONNRESET', err: { code: 'ECONNRESET' }, expected: 'transient' },
+  ];
+
+  for (const { name, err, expected } of cases) {
+    const actual = classifyHorizonError(err);
+    if (actual !== expected) {
+      throw new Error(`Horizon error classification mismatch for ${name}: expected ${expected}, got ${actual}`);
+    }
+  }
+  return true;
 }

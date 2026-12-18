@@ -24,6 +24,22 @@ export const UNREAD_RETENTION_DAYS = 90;
 const DAY_MS = 24 * 3600 * 1000;
 
 /**
+ * Compute exact retention cutoffs from a reference time.
+ * Pure helper: uses exact millisecond subtraction (no local-midnight rounding)
+ * so rows are never deleted before their retention window elapses.
+ *
+ * @param {Date} now - Reference time.
+ * @returns {{ readCutoff: Date, unreadCutoff: Date }}
+ */
+export function computeRetentionCutoffs(now) {
+  const nowMs = now.getTime();
+  return {
+    readCutoff: new Date(nowMs - READ_RETENTION_DAYS * DAY_MS),
+    unreadCutoff: new Date(nowMs - UNREAD_RETENTION_DAYS * DAY_MS),
+  };
+}
+
+/**
  * Prune stale in-app notifications according to the retention policy.
  * Deletes read notifications older than 30 days and unread notifications
  * older than 90 days.
@@ -33,8 +49,7 @@ const DAY_MS = 24 * 3600 * 1000;
  * @returns {Promise<number>} Number of deleted notification records
  */
 export async function cleanupStaleNotifications({ now = new Date() } = {}) {
-  const readCutoff = new Date(now.getTime() - READ_RETENTION_DAYS * DAY_MS);
-  const unreadCutoff = new Date(now.getTime() - UNREAD_RETENTION_DAYS * DAY_MS);
+  const { readCutoff, unreadCutoff } = computeRetentionCutoffs(now);
 
   try {
     const { count } = await prisma.notification.deleteMany({
