@@ -36,11 +36,16 @@ router.get('/:from/:to', rules.assetCodeParams, validate,
   async (req, res) => {
     try {
       const { from, to } = req.params;
-      const rate = await getRate(from, to);
-      if (rate === null) {
+      const quote = await getRate(from, to);
+      if (quote === null) {
         return res.status(503).json({ error: `Exchange rate unavailable for ${from}/${to}: no liquidity in orderbook` });
       }
-      res.json({ from, to, rate });
+
+      const { rate, rateAgeSeconds, provider, stale } = quote;
+      const remainingSeconds = stale ? 0 : Math.max(0, Math.floor(TTL.RATE / 1000 - rateAgeSeconds));
+
+      res.set('Cache-Control', stale ? 'no-store' : `public, max-age=${remainingSeconds}`);
+      res.json({ from, to, rate, rateAgeSeconds, provider, stale });
     } catch (error) {
       logError(req, error, { from: req.params.from, to: req.params.to });
       res.status(500).json({ error: 'Failed to retrieve exchange rate' });

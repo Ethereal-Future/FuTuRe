@@ -3,6 +3,7 @@ import { transactionService } from '../services/transactions.js';
 import { validate, rules } from '../middleware/validate.js';
 import { broadcastToAccount } from '../services/websocket.js';
 import { requireAuth, requireOwnAccount } from '../middleware/auth.js';
+import { decodeCursor, encodeCursor } from '../utils/paginationCursor.js';
 import logger from '../config/logger.js';
 
 const router = express.Router();
@@ -150,9 +151,18 @@ router.get('/:accountId', rules.accountIdParam, validate, async (req, res) => {
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const pageSize = Math.min(100, Math.max(1, parseInt(req.query.pageSize) || parseInt(req.query.limit) || 20));
 
+    let cursor;
+    if (req.query.cursor !== undefined && req.query.cursor !== '') {
+      try {
+        cursor = decodeCursor(req.query.cursor);
+      } catch (cursorError) {
+        return res.status(400).json({ error: 'Invalid pagination cursor' });
+      }
+    }
+
     const options = {
       limit: pageSize,
-      cursor: req.query.cursor,
+      cursor,
       order: req.query.order || 'desc',
       includeFailed: req.query.includeFailed === 'true',
       search: req.query.search,
@@ -164,7 +174,13 @@ router.get('/:accountId', rules.accountIdParam, validate, async (req, res) => {
     };
 
     const data = await transactionService.getTransactions(accountId, options);
-    const nextCursor = data.length === pageSize ? (data[data.length - 1]?.paging_token ?? null) : null;
+    const lastItem = data.length === pageSize ? data[data.length - 1] : null;
+    const nextCursor = lastItem
+      ? encodeCursor({
+          timestamp: lastItem.created_at ?? lastItem.date ?? lastItem.paging_token,
+          id: lastItem.id ?? lastItem.paging_token ?? lastItem.hash,
+        })
+      : null;
 
     res.json({
       data,
@@ -273,8 +289,18 @@ router.get('/:accountId/search', rules.accountIdParam, validate, async (req, res
       assetCode,
       minAmount,
       maxAmount,
-      limit = 50
+      limit = 50,
+      cursor: rawCursor,
     } = req.query;
+
+    let cursor;
+    if (rawCursor !== undefined && rawCursor !== '') {
+      try {
+        cursor = decodeCursor(rawCursor);
+      } catch (cursorError) {
+        return res.status(400).json({ error: 'Invalid pagination cursor' });
+      }
+    }
 
     const options = {
       search,
@@ -284,6 +310,7 @@ router.get('/:accountId/search', rules.accountIdParam, validate, async (req, res
       minAmount: minAmount ? parseFloat(minAmount) : undefined,
       maxAmount: maxAmount ? parseFloat(maxAmount) : undefined,
       limit: Math.min(100, Math.max(1, parseInt(limit) || 50)),
+      cursor,
     };
 
     const results = await transactionService.searchTransactions(accountId, options);

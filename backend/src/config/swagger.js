@@ -251,8 +251,18 @@ const options = {
         // ── Path payments ─────────────────────────────────────────────────────
         PathPaymentRequest: {
           type: 'object',
-          required: ['sourceSecret', 'destination', 'sendAsset', 'sendAmount', 'destAsset'],
+          required: ['sourceSecret', 'destination', 'sendAsset', 'destAsset'],
+          description:
+            'Path payment request. Use `mode: "strict-send"` with `sendAmount` (the exact amount to spend) or `mode: "strict-receive"` with `destAmount` (the exact amount the destination must receive).',
           properties: {
+            mode: {
+              type: 'string',
+              enum: ['strict-send', 'strict-receive'],
+              default: 'strict-send',
+              description:
+                'Payment mode. `strict-send` fixes the source amount; `strict-receive` fixes the destination amount and treats the source amount as a maximum.',
+              example: 'strict-send',
+            },
             sourceSecret: {
               type: 'string',
               example: 'SCZANGBA5RLKJNMDBJKTA7LCMNSZXJVLCMSBXOLQXGAEOP7SKNU4PX2',
@@ -269,7 +279,17 @@ const options = {
                 issuer: { type: 'string', nullable: true, example: null },
               },
             },
-            sendAmount: { type: 'string', example: '10.0000000' },
+            sendAmount: {
+              type: 'string',
+              description:
+                'Exact source amount for `strict-send`. In `strict-receive` mode this is treated as the maximum source amount to spend.',
+              example: '10.0000000',
+            },
+            destAmount: {
+              type: 'string',
+              description: 'Exact destination amount to receive (required for `strict-receive`).',
+              example: '1.2000000',
+            },
             destAsset: {
               type: 'object',
               required: ['code'],
@@ -291,6 +311,51 @@ const options = {
               description: 'Allowed slippage in basis points (e.g. 50 = 0.5%).',
               example: 50,
             },
+          },
+        },
+        PathPaymentResponse: {
+          type: 'object',
+          description:
+            'Mode-aware path payment result. `strict-send` responses expose `destinationAmountMin` (the minimum the destination is guaranteed to receive); `strict-receive` responses expose `sourceAmountMax` (the maximum the source will spend). The legacy `sourceAmount` / `destinationAmount` fields are deprecated and will be removed after the documented transition window.',
+          properties: {
+            mode: {
+              type: 'string',
+              enum: ['strict-send', 'strict-receive'],
+              example: 'strict-receive',
+            },
+            sourceAmountMax: {
+              type: 'string',
+              description:
+                'Maximum source amount that may be spent. Present for `strict-receive` responses only.',
+              example: '10.0000000',
+            },
+            destinationAmountMin: {
+              type: 'string',
+              description:
+                'Minimum destination amount guaranteed to be received. Present for `strict-send` responses only.',
+              example: '1.2000000',
+            },
+            sourceAmount: {
+              type: 'string',
+              deprecated: true,
+              description:
+                'DEPRECATED: use `sourceAmountMax` (strict-receive) or `destinationAmountMin` (strict-send). In strict-receive mode this value is a maximum, not a guaranteed amount.',
+              example: '10.0000000',
+            },
+            destinationAmount: {
+              type: 'string',
+              deprecated: true,
+              description:
+                'DEPRECATED: use `destinationAmountMin` (strict-send) or `sourceAmountMax` (strict-receive).',
+              example: '1.2000000',
+            },
+            hash: {
+              type: 'string',
+              description: 'The transaction hash on the Stellar network.',
+              example: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2',
+            },
+            ledger: { type: 'integer', example: 48392011 },
+            successful: { type: 'boolean', example: true },
           },
         },
         // ── Transactions ─────────────────────────────────────────────────────
@@ -386,6 +451,44 @@ const options = {
               description: 'Best ask price from the SDEX order book.',
               example: '0.1234567',
             },
+            rateAgeSeconds: {
+              type: 'integer',
+              minimum: 0,
+              description:
+                'Age of the quoted rate in seconds. 0 means the quote was fetched live for this request.',
+              example: 12,
+            },
+            provider: {
+              type: 'string',
+              description: 'Source that produced the quote (e.g. an aggregator name or "sdex").',
+              example: 'sdex',
+            },
+            stale: {
+              type: 'boolean',
+              description:
+                'True when the quote is served from cache/fallback and is older than the freshness window.',
+              example: false,
+            },
+          },
+        },
+        ExchangeRateResponse: {
+          type: 'object',
+          description:
+            'Exchange rate response. The `Cache-Control` header reflects the remaining freshness of the quote (e.g. `public, max-age=30`); when `stale` is true the header is `no-store`.',
+          headers: {
+            'Cache-Control': {
+              description:
+                'Remaining freshness of the quoted rate, matching `rateAgeSeconds`. `no-store` when the quote is stale.',
+              schema: { type: 'string', example: 'public, max-age=30' },
+            },
+          },
+          properties: {
+            from: { type: 'string', example: 'XLM' },
+            to: { type: 'string', example: 'USDC' },
+            rate: { type: 'string', example: '0.1234567' },
+            rateAgeSeconds: { type: 'integer', minimum: 0, example: 12 },
+            provider: { type: 'string', example: 'sdex' },
+            stale: { type: 'boolean', example: false },
           },
         },
         FeeStats: {
@@ -579,6 +682,41 @@ const options = {
             },
           },
         },
+        StreamTicketRequest: {
+          type: 'object',
+          description:
+            'Request body for exchanging an authenticated session for a short-lived, single-use SSE ticket. Requires a valid `Authorization: Bearer <token>` header.',
+          properties: {
+            streamId: {
+              type: 'string',
+              format: 'uuid',
+              description: 'Optional stream to scope the ticket to.',
+              example: '550e8400-e29b-41d4-a716-446655440000',
+            },
+          },
+        },
+        StreamTicketResponse: {
+          type: 'object',
+          properties: {
+            ticket: {
+              type: 'string',
+              description:
+                'Opaque, single-use ticket valid for 60 seconds. Pass it to the SSE endpoint as `?ticket=<ticket>`.',
+              example: 'stk_01HX...',
+            },
+            expiresInSeconds: {
+              type: 'integer',
+              description: 'Lifetime of the ticket in seconds (always 60).',
+              example: 60,
+            },
+            expiresAt: {
+              type: 'string',
+              format: 'date-time',
+              description: 'Absolute expiry timestamp of the ticket.',
+              example: '2026-03-15T14:01:00.000Z',
+            },
+          },
+        },
         // ── Shared ────────────────────────────────────────────────────────────
         Error: {
           type: 'object',
@@ -693,6 +831,23 @@ const options = {
           required: false,
           description: 'Unique client-generated key (1-255 alphanumeric/hyphen characters). When provided, a repeated request with the same key returns the original cached response instead of creating a duplicate resource. Optional — requests without it are processed normally.',
           schema: { type: 'string', example: 'a1b2c3d4-e5f6-4a1b-8c3d-4e5f6a1b2c3d' },
+        },
+        StreamTicket: {
+          name: 'ticket',
+          in: 'query',
+          required: false,
+          description:
+            'Short-lived, single-use ticket obtained from `POST /api/v1/streaming/ticket`. Valid for 60 seconds and consumed on first use. Preferred over passing a long-lived token in the query string.',
+          schema: { type: 'string', example: 'stk_01HX...' },
+        },
+        StreamTokenQuery: {
+          name: 'token',
+          in: 'query',
+          required: false,
+          deprecated: true,
+          description:
+            'DEPRECATED: passing a long-lived auth token in the query string leaks it into access logs, proxies and browser history. Use the `Authorization` header or exchange a one-time ticket via `POST /api/v1/streaming/ticket`. Query-string tokens are rejected with 401 after the deprecation window.',
+          schema: { type: 'string' },
         },
       },
     },

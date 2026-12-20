@@ -6,8 +6,14 @@ import logger from '../config/logger.js';
 import { idempotencyMiddleware } from '../middleware/idempotency.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireStreamAccess, requireStreamOwner } from '../middleware/streamAuth.js';
+import { issueStreamTicket } from '../services/streamTickets.js';
 
 const router = express.Router();
+
+// Lifetime of a one-time SSE stream ticket. Tickets are short-lived because
+// they are passed in the query string of the EventSource URL (browsers cannot
+// set headers on EventSource), which may be captured by access logs/proxies.
+const STREAM_TICKET_TTL_SECONDS = 60;
 
 // Streaming payments are per-sender user data (the swagger spec already
 // documents 401 responses here); require a logged-in caller (#1102).
@@ -282,6 +288,48 @@ router.get('/analytics', async (req, res) => {
   } catch (error) {
     logger.error('streaming.route.analytics.failed', { error: error.message });
     res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * @swagger
+ * /api/streaming/ticket:
+ *   post:
+ *     summary: Issue a one-time ticket for an SSE stream connection
+ *     description: >
+ *       Issues a single-use, short-lived (60 second) ticket bound to the
+ *       authenticated user. The ticket must be redeemed exactly once when
+ *       opening the SSE connection; subsequent uses are rejected.
+ *       Passing long-lived auth tokens in the query string is deprecated and
+ *       will be rejected with 401 after the deprecation window.
+ *     tags: [Streaming]
+ *     responses:
+ *       201:
+ *         description: Ticket issued successfully
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 ticket:
+ *                   type: string
+ *                 expiresInSeconds:
+ *                   type: integer
+ *                   example: 60
+ *       401:
+ *         $ref: '#/components/responses/Unauthorized'
+ *       429:
+ *         $ref: '#/components/responses/TooManyRequests'
+ *       500:
+ *         $ref: '#/components/responses/InternalServerError'
+ */
+router.post('/ticket', async (req, res) => {
+  try {
+    const ticket = await issueStreamTicket(req.user, { ttlSeconds: STREAM_TICKET_TTL_SECONDS });
+    res.status(201).json({ ticket, expiresInSeconds: STREAM_TICKET_TTL_SECONDS });
+  } catch (error) {
+    logger.error('streaming.route.ticket.failed', { error: error.message });
+    res.status(500).json({ error: 'Failed to issue stream ticket' });
   }
 });
 
