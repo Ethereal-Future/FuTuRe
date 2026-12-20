@@ -5,10 +5,16 @@ import prisma from '../db/client.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireAdmin } from '../middleware/adminAuth.js';
 import logger from '../config/logger.js';
+import { auditLogger } from '../services/auditLogger.js';
 
 const router = express.Router();
 const retryService = new TransactionRetryService();
 const metricsService = new RetryMetricsService();
+
+// Only transactions in these recorded states may be rebuilt and resubmitted.
+// Anything else (e.g. succeeded/completed) is terminal and must never be replayed.
+const RETRYABLE_STATUSES = new Set(['failed', 'pending_retry', 'pending-retry', 'retry_pending']);
+=======
 
 // All retry routes require an authenticated caller.
 router.use(requireAuth);
@@ -32,6 +38,37 @@ retryService.on('circuitBreakerOpen', () => {
 
 function getUserId(req) {
   return req.user?.sub || req.user?.id || req.user?.userId;
+}
+
+function normalizeStatus(status) {
+  return typeof status === 'string' ? status.trim().toLowerCase() : '';
+}
+
+function isRetryableStatus(status) {
+  return RETRYABLE_STATUSES.has(normalizeStatus(status));
+}
+
+async function recordRetryAudit(req, entry) {
+  const payload = {
+    action: 'transaction_retry_requested',
+    actorId: getUserId(req) ?? null,
+    actorEmail: req.user?.email ?? null,
+    actorRole: req.user?.role ?? null,
+    ip: req.ip ?? null,
+    ...entry,
+  };
+
+  try {
+    if (auditLogger && typeof auditLogger.log === 'function') {
+      await auditLogger.log(payload);
+    } else if (auditLogger && typeof auditLogger.record === 'function') {
+      await auditLogger.record(payload);
+    } else {
+      logger.info(payload, 'transaction retry audit');
+    }
+  } catch (auditError) {
+    logger.error({ err: auditError, ...payload }, 'Failed to write retry audit entry');
+  }
 }
 
 /**
@@ -152,12 +189,67 @@ router.post('/transaction', async (req, res) => {
         hash: transactionHash,
         OR: [{ senderId: userId }, { recipientId: userId }],
       },
-      select: { id: true, hash: true },
+      select: {
+        id: true,
+        hash: true,
+        status: true,
+        amount: true,
+        fee: true,
+        senderId: true,
+        recipientId: true,
+      },
     });
 
     if (!transaction) {
       return res.status(404).json({ error: 'Transaction not found' });
     }
+
+    if (!isRetryableStatus(transaction.status)) {
+      await recordRetryAudit(req, {
+        transactionId: transaction.id,
+        transactionHash: transaction.hash,
+        recordedStatus: transaction.status ?? null,
+        outcome: 'rejected',
+        reason: 'non_retryable_status',
+      });
+
+      return res.status(409).json({
+        error: `Transaction cannot be retried from status "${transaction.status ?? 'unknown'}"`,
+        status: transaction.status ?? null,
+      });
+    }
+
+    // Re-validate the sender's balance before rebuilding the transaction.
+    const sender = await prisma.account.findUnique({
+      where: { userId: transaction.senderId },
+      select: { id: true, balance: true },
+    });
+
+    const requiredBalance = Number(transaction.amount ?? 0) + Number(transaction.fee ?? 0);
+    const availableBalance = Number(sender?.balance ?? 0);
+
+    if (!sender || !Number.isFinite(availableBalance) || availableBalance < requiredBalance) {
+      await recordRetryAudit(req, {
+        transactionId: transaction.id,
+        transactionHash: transaction.hash,
+        recordedStatus: transaction.status ?? null,
+        outcome: 'rejected',
+        reason: 'insufficient_balance',
+        requiredBalance,
+        availableBalance: Number.isFinite(availableBalance) ? availableBalance : null,
+      });
+
+      return res.status(400).json({
+        error: 'Insufficient balance to retry transaction',
+      });
+    }
+
+    await recordRetryAudit(req, {
+      transactionId: transaction.id,
+      transactionHash: transaction.hash,
+      recordedStatus: transaction.status ?? null,
+      outcome: 'accepted',
+    });
 
     const result = await retryService.executeWithRetry(
       async () => ({ retried: true, transactionHash: transaction.hash, transactionId: transaction.id }),

@@ -4,9 +4,29 @@ import logger from '../config/logger.js';
 import { sendEmail } from '../notifications/channels/email.js';
 
 const LOCKOUT_THRESHOLD = 5;
-const LOCKOUT_DURATION_MS = 30 * 60 * 1000; // 30 minutes
+const DEFAULT_LOCKOUT_DURATION_MS = 30 * 60 * 1000; // 30 minutes
 const FAILED_ATTEMPT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const IP_BLOCK_DURATION_MS = 60 * 60 * 1000; // 1 hour
+
+/**
+ * Resolve the lockout duration from configuration.
+ *
+ * Reads `ACCOUNT_LOCKOUT_DURATION_MS` (or `LOCKOUT_DURATION_MS`) from the
+ * environment on every call so the duration is configurable at runtime and
+ * in tests. Falls back to the 30 minute default when unset or invalid.
+ *
+ * @returns {number} Lockout duration in milliseconds
+ */
+export function getLockoutDuration() {
+  const raw = process.env.ACCOUNT_LOCKOUT_DURATION_MS ?? process.env.LOCKOUT_DURATION_MS;
+  if (raw !== undefined && raw !== null && raw !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return DEFAULT_LOCKOUT_DURATION_MS;
+}
 
 let redisBackend = null;
 
@@ -39,6 +59,13 @@ async function initRedis() {
 //   Because Lua scripts run single-threaded inside Redis, no two callers can
 //   interleave between the INCR and the EXPIRE — the counter is always exact.
 //
+//   Fixed-window semantics (ISSUE-1845):
+//     The window is anchored at the first failed attempt. The counter TTL is
+//     only set when the window is created (current == 1) and is never
+//     refreshed on subsequent failures. Previously the no-Redis fallback
+//     re-set the TTL on every increment, which let an attacker pace attempts
+//     just under the threshold and keep the counter alive forever.
+//
 //   Script contract:
 //     KEYS[1]  = failed_login:<username>  counter key
 //     ARGV[1]  = window TTL in seconds
@@ -54,7 +81,12 @@ return current
 
 /**
  * Atomically increment the failed-login counter for `username` and return
- * the new total within the current window.
+ * the new total within the current fixed window.
+ *
+ * The window starts on the first failure and is never extended by later
+ * failures: the TTL is only applied when the counter is created. Once the
+ * window expires the counter is gone and the next failure starts a fresh
+ * window.
  *
  * Falls back gracefully to a non-atomic in-memory path when Redis is not
  * configured (dev/test environments), preserving existing behaviour.
@@ -77,11 +109,18 @@ async function atomicIncrFailedAttempt(redis, key) {
     return Number(result);
   }
 
-  // No-Redis fallback (dev / test): simple in-memory counter
-  // Not safe under concurrency but acceptable outside production
-  const current = (await redis.get(key)) || 0;
+  // No-Redis fallback (dev / test): simple in-memory counter.
+  // Not safe under concurrency but acceptable outside production.
+  // The TTL is only set when the window is created so the window stays
+  // fixed from the first failure and is not refreshed by later attempts.
+  const existing = await redis.get(key);
+  const current = existing || 0;
   const next = current + 1;
-  await redis.set(key, next, windowTtlSeconds);
+  if (current === 0) {
+    await redis.set(key, next, windowTtlSeconds);
+  } else {
+    await redis.set(key, next);
+  }
   return next;
 }
 
@@ -109,12 +148,13 @@ export async function recordFailedLogin(username, ipAddress) {
 
   if (attemptCount >= LOCKOUT_THRESHOLD) {
     const now = Date.now();
+    const lockoutDurationMs = getLockoutDuration();
 
     // Lock the account
     await redis.set(
       lockoutKey,
       { lockedAt: now, ipAddress },
-      Math.ceil(LOCKOUT_DURATION_MS / 1000),
+      Math.ceil(lockoutDurationMs / 1000),
     );
 
     // Also block the originating IP
@@ -136,7 +176,7 @@ export async function recordFailedLogin(username, ipAddress) {
             `Hi ${username},\n\n` +
             `Your account has been temporarily locked after ${attemptCount} failed ` +
             `login attempts from IP ${ipAddress}.\n\n` +
-            `It will unlock at ${new Date(now + LOCKOUT_DURATION_MS).toISOString()}.\n\n` +
+            `It will unlock at ${new Date(now + lockoutDurationMs).toISOString()}.\n\n` +
             `If this was not you, please contact support immediately.`,
         });
       }
@@ -174,8 +214,13 @@ export async function clearFailedAttempts(username) {
   await redis.delete(failedKey);
 }
 
-export function getLockoutDuration() {
-  return LOCKOUT_DURATION_MS;
+/**
+ * Record a successful login: clears the failed-attempt counter so the next
+ * failure starts a fresh fixed window.
+ */
+export async function recordSuccessfulLogin(username) {
+  await clearFailedAttempts(username);
+  logger.info({ username }, 'Failed login attempts cleared after successful login');
 }
 
 // ── Unified Brute-Force Protection (IP-based) ─────────────────────────────────

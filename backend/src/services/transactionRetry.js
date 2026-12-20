@@ -151,12 +151,58 @@ class TransactionRetryService extends EventEmitter {
   }
 
   /**
+   * Re-validate that an account has sufficient balance to cover a transaction amount.
+   * Used before rebuilding/resubmitting a transaction so stale balance data cannot
+   * cause an underfunded retry.
+   * @param {object} params
+   * @param {number|string} params.amount - Required amount (must be a finite, non-negative number)
+   * @param {number|string} params.availableBalance - Currently available balance
+   * @param {string} [params.asset='XLM'] - Asset code, used in the error message
+   * @returns {{sufficient: boolean, availableBalance: number, requiredAmount: number, shortfall: number}}
+   * @throws {Error} If the amount or balance is not a valid finite number
+   */
+  validateBalance({ amount, availableBalance, asset = 'XLM' } = {}) {
+    const requiredAmount = Number(amount);
+    const balance = Number(availableBalance);
+
+    if (!Number.isFinite(requiredAmount) || requiredAmount < 0) {
+      throw new Error(`Invalid transaction amount: ${amount}`);
+    }
+    if (!Number.isFinite(balance)) {
+      throw new Error(`Invalid available balance: ${availableBalance}`);
+    }
+
+    const shortfall = Math.max(0, requiredAmount - balance);
+    const sufficient = shortfall === 0;
+
+    if (!sufficient) {
+      const error = new Error(
+        `Insufficient balance: need ${requiredAmount} ${asset}, available ${balance} ${asset}`
+      );
+      error.code = 'INSUFFICIENT_FUNDS';
+      error.errorType = 'INSUFFICIENT_FUNDS';
+      error.shortfall = shortfall;
+      throw error;
+    }
+
+    return {
+      sufficient,
+      availableBalance: balance,
+      requiredAmount,
+      shortfall
+    };
+  }
+
+  /**
    * Determine whether an error's classification is retryable.
    * VALIDATION and INSUFFICIENT_FUNDS errors are never retried.
    * @param {Error} error - Error to evaluate
    * @returns {boolean} True if the error should be retried
    */
   shouldRetry(error) {
+    if (error?.code === 'INSUFFICIENT_FUNDS' || error?.errorType === 'INSUFFICIENT_FUNDS') {
+      return false;
+    }
     const errorType = this.classifyError(error);
 
     // Don't retry validation errors or insufficient funds

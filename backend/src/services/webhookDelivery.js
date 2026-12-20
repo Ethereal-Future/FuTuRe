@@ -18,6 +18,7 @@
 import pLimit from 'p-limit';
 import prisma from '../db/client.js';
 import logger from '../config/logger.js';
+import { validateUrl } from '../utils/ssrfValidator.js';
 
 /** Maximum concurrent outbound HTTP delivery attempts across all webhooks. */
 const MAX_CONCURRENT_DELIVERIES = Number(process.env.WEBHOOK_MAX_CONCURRENT ?? 10);
@@ -36,6 +37,82 @@ export function retryDelayMs(attempt) {
   const base = 1_000;
   const cap = 60_000;
   return Math.min(base * 2 ** attempt, cap);
+}
+
+/** Maximum number of redirect hops followed during a single delivery attempt. */
+export const MAX_REDIRECTS = Number(process.env.WEBHOOK_MAX_REDIRECTS ?? 5);
+
+/**
+ * Validate a webhook target URL (initial target or redirect hop) with the
+ * shared SSRF validator. Throws if the URL is not allowed.
+ *
+ * @param {string} url
+ * @returns {Promise<void>}
+ */
+export async function assertSafeWebhookUrl(url) {
+  const result = await validateUrl(url);
+  if (!result || result.valid === false || result.safe === false) {
+    const reason = (result && (result.reason || result.error)) || 'URL rejected by SSRF validator';
+    const err = new Error(`Blocked webhook target URL: ${reason}`);
+    err.code = 'SSRF_BLOCKED';
+    throw err;
+  }
+}
+
+/**
+ * Perform a webhook HTTP request while validating every redirect target.
+ *
+ * Automatic redirect following is disabled; each `Location` header is resolved
+ * against the current URL and run through the SSRF validator before the next
+ * request is issued. Redirects to private, loopback, link-local, or metadata
+ * ranges are blocked.
+ *
+ * @param {string} url
+ * @param {object} [options] - fetch options (method, headers, body, signal, ...).
+ * @param {Function} [fetchImpl=fetch]
+ * @returns {Promise<Response>}
+ */
+export async function fetchWithSafeRedirects(url, options = {}, fetchImpl = fetch) {
+  let currentUrl = url;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    await assertSafeWebhookUrl(currentUrl);
+
+    const response = await fetchImpl(currentUrl, {
+      ...options,
+      redirect: 'manual',
+    });
+
+    const isRedirect =
+      response.status >= 300 && response.status < 400 && response.headers?.get?.('location');
+
+    if (!isRedirect) {
+      return response;
+    }
+
+    if (hop === MAX_REDIRECTS) {
+      const err = new Error(`Too many redirects (max ${MAX_REDIRECTS})`);
+      err.code = 'TOO_MANY_REDIRECTS';
+      throw err;
+    }
+
+    const location = response.headers.get('location');
+    let nextUrl;
+    try {
+      nextUrl = new URL(location, currentUrl).toString();
+    } catch {
+      const err = new Error(`Invalid redirect location: ${location}`);
+      err.code = 'INVALID_REDIRECT';
+      throw err;
+    }
+
+    // Validate the redirect target before issuing the next request.
+    await assertSafeWebhookUrl(nextUrl);
+    currentUrl = nextUrl;
+  }
+
+  // Unreachable: loop returns or throws.
+  throw new Error('Redirect handling failed');
 }
 
 /**
@@ -60,6 +137,11 @@ export async function deliverWebhook(delivery, httpDeliverFn) {
     const attempt = delivery.attempt + 1;
 
     try {
+      // Validate the initial target URL before handing off to the deliverer.
+      if (delivery?.webhook?.url) {
+        await assertSafeWebhookUrl(delivery.webhook.url);
+      }
+
       await httpDeliverFn(delivery);
 
       await prisma.webhookDelivery.update({
