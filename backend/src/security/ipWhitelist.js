@@ -43,6 +43,131 @@ function isValidCIDR(cidr) {
   return true;
 }
 
+// ── Normalized CIDR range handling ───────────────────────────────────────────
+// Rules are parsed into [start, end] BigInt ranges per address family so that
+// overlapping/adjacent ranges can be merged and evaluated deterministically.
+
+const RANGE_BITS = { 32: 32, 128: 128 };
+
+function familyBits(bits) {
+  return bits === 32 ? 'ipv4' : 'ipv6';
+}
+
+function parseIPRange(entry) {
+  if (!entry || typeof entry !== 'string') return null;
+  const trimmed = entry.trim();
+  if (!trimmed) return null;
+
+  let ipPart = trimmed;
+  let prefix = null;
+  if (trimmed.includes('/')) {
+    const [ip, prefixText] = trimmed.split('/');
+    if (!isValidCIDR(trimmed)) return null;
+    ipPart = ip;
+    prefix = parseInt(prefixText, 10);
+  }
+
+  const parsed = ipToBigInt(ipPart);
+  if (!parsed) return null;
+
+  const bits = parsed.bits;
+  const max = (1n << BigInt(bits)) - 1n;
+  const effectivePrefix = prefix === null ? bits : prefix;
+  const hostBits = BigInt(bits - effectivePrefix);
+  const mask = effectivePrefix === 0 ? 0n : (max << hostBits) & max;
+  const start = parsed.value & mask;
+  const end = start + ((1n << hostBits) - 1n);
+
+  return { family: familyBits(bits), bits, start, end };
+}
+
+function mergeRanges(ranges) {
+  if (!ranges || ranges.length === 0) return [];
+  const sorted = [...ranges].sort((a, b) => {
+    if (a.start < b.start) return -1;
+    if (a.start > b.start) return 1;
+    if (a.end < b.end) return -1;
+    if (a.end > b.end) return 1;
+    return 0;
+  });
+
+  const merged = [];
+  for (const range of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && range.start <= last.end + 1n) {
+      if (range.end > last.end) last.end = range.end;
+    } else {
+      merged.push({ family: range.family, bits: range.bits, start: range.start, end: range.end });
+    }
+  }
+  return merged;
+}
+
+function rangeContains(outer, inner) {
+  return outer.family === inner.family && outer.start <= inner.start && outer.end >= inner.end;
+}
+
+function rangesOverlap(a, b) {
+  return a.family === b.family && a.start <= b.end && b.start <= a.end;
+}
+
+function isInRanges(value, ranges) {
+  for (const range of ranges) {
+    if (value.bits !== range.bits) continue;
+    if (value.value >= range.start && value.value <= range.end) return true;
+  }
+  return false;
+}
+
+/**
+ * Normalize a set of allow/deny rules into merged ranges and validate that no
+ * deny rule is fully shadowed by an allow rule.
+ *
+ * @param {string[]} allowRules - allow IPs/CIDRs
+ * @param {string[]} denyRules - deny IPs/CIDRs
+ * @returns {{ allow: object[], deny: object[] }}
+ * @throws {Error} when a deny rule is fully contained in an allow rule
+ */
+function normalizeRules(allowRules = [], denyRules = []) {
+  const allow = mergeRanges(
+    allowRules.map(parseIPRange).filter(Boolean)
+  );
+  const deny = mergeRanges(
+    denyRules.map(parseIPRange).filter(Boolean)
+  );
+
+  for (const denyRange of deny) {
+    for (const allowRange of allow) {
+      if (rangeContains(allowRange, denyRange)) {
+        throw new Error(
+          `Shadowed deny rule: deny range [${denyRange.start}, ${denyRange.end}] ` +
+          `is fully contained in allow range [${allowRange.start}, ${allowRange.end}]`
+        );
+      }
+    }
+  }
+
+  return { allow, deny };
+}
+
+// Normalized rule sets derived from the in-memory cache (rebuilt on changes)
+let normalizedRules = { allow: [], deny: [] };
+
+function rebuildNormalizedRules() {
+  const allowRules = [];
+  const denyRules = [];
+  for (const [entryIp, entry] of whitelistedIPsCache.entries()) {
+    const rule = entry?.cidr || (entryIp.includes('/') ? entryIp : entryIp);
+    if (entry?.action === 'deny' || entry?.deny === true) {
+      denyRules.push(rule);
+    } else {
+      allowRules.push(rule);
+    }
+  }
+  normalizedRules = normalizeRules(allowRules, denyRules);
+  return normalizedRules;
+}
+
 // Validate IP address (IPv4, IPv6, or CIDR)
 function isValidIP(ip) {
   if (!ip || typeof ip !== 'string') return false;
@@ -269,6 +394,13 @@ function isIPInCIDR(ip, cidr) {
   return (addressValue.value & mask) === (networkValue.value & mask);
 }
 
+// Check whether an IP falls inside a normalized range set
+function isIPInRanges(ip, ranges) {
+  const addressValue = ipToBigInt(ip);
+  if (!addressValue) return false;
+  return isInRanges(addressValue, ranges);
+}
+
 // Initialize cache from database
 async function initializeCache() {
   if (cacheInitialized) return;
@@ -308,6 +440,9 @@ async function initializeCache() {
       }
     }
 
+    // Normalize and validate rules at load time (throws on shadowed deny rules)
+    rebuildNormalizedRules();
+
     cacheInitialized = true;
     logger.info('IP whitelist cache initialized', {
       count: whitelistedIPsCache.size,
@@ -328,21 +463,24 @@ async function isWhitelisted(ip) {
   if (!cacheInitialized) {
     await initializeCache();
   }
-  
-  // Fast path: check in-memory cache
-  if (whitelistedIPsCache.has(ip)) return true;
-  
-  // Check CIDR ranges in memory cache
-  for (const [entryIp, entry] of whitelistedIPsCache.entries()) {
-    const cidr = entry?.cidr || (entryIp.includes('/') ? entryIp : null);
-    if (cidr && isIPInCIDR(ip, cidr)) return true;
+
+  // Evaluate normalized rules: deny rules always take precedence over allow
+  // rules, and merged ranges make the decision independent of insertion order.
+  const addressValue = ipToBigInt(ip);
+  if (addressValue) {
+    if (isInRanges(addressValue, normalizedRules.deny)) return false;
+    if (isInRanges(addressValue, normalizedRules.allow)) return true;
   }
+  
+  // Fast path: check in-memory cache for exact entries
+  if (whitelistedIPsCache.has(ip)) return true;
   
   // If Redis is available, check if we missed an update (cache miss recovery)
   const redisEntry = await readCachedEntry(ip);
   if (redisEntry) {
     // Update local cache and return true
     whitelistedIPsCache.set(ip, redisEntry);
+    rebuildNormalizedRules();
     logger.debug('IP whitelist cache miss recovered from Redis', { ip });
     return true;
   }
@@ -372,6 +510,7 @@ async function addToWhitelist(ip, reason = null, adminId = null) {
 
     // Update local cache immediately
     whitelistedIPsCache.set(ip, entry);
+    rebuildNormalizedRules();
 
     // Write to Redis cache
     await writeCachedEntry(entry);
@@ -409,6 +548,7 @@ async function removeFromWhitelist(ip, adminId = null) {
 
     // Update local cache immediately
     whitelistedIPsCache.delete(ip);
+    rebuildNormalizedRules();
 
     // Remove from Redis cache
     await deleteCachedEntry(ip);
@@ -444,6 +584,7 @@ async function clearWhitelist(adminId = null) {
     
     // Update local cache immediately
     whitelistedIPsCache.clear();
+    rebuildNormalizedRules();
 
     // Clear Redis cache keys in background
     if (redisReady(publisher)) {
@@ -538,6 +679,11 @@ export {
   closeRedisConnections,
   isValidIP,
   isIPInCIDR,
+  isIPInRanges,
+  parseIPRange,
+  mergeRanges,
+  normalizeRules,
+  rebuildNormalizedRules,
 };
 
 export default {
@@ -551,4 +697,9 @@ export default {
   closeRedisConnections,
   isValidIP,
   isIPInCIDR,
+  isIPInRanges,
+  parseIPRange,
+  mergeRanges,
+  normalizeRules,
+  rebuildNormalizedRules,
 };

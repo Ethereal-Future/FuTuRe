@@ -4,10 +4,173 @@ import prisma from '../db/client.js';
 
 const incidentLogger = logger.child({ component: 'incident-response' });
 
+const SEVERITY_RANK = {
+  LOW: 1,
+  MEDIUM: 2,
+  HIGH: 3,
+  CRITICAL: 4
+};
+
+const DEFAULT_DEDUPE_WINDOW_MS = 15 * 60 * 1000;
+const DEFAULT_QUIET_PERIOD_MS = 30 * 60 * 1000;
+
 class IncidentResponse {
-  constructor() {
+  constructor(options = {}) {
     this.responsePlaybooks = new Map();
+    this.dedupeWindowMs = options.dedupeWindowMs ?? DEFAULT_DEDUPE_WINDOW_MS;
+    this.quietPeriodMs = options.quietPeriodMs ?? DEFAULT_QUIET_PERIOD_MS;
+    this.notifier = options.notifier || (async (incident, reason) => {
+      incidentLogger.warn('Security incident page', {
+        incidentId: incident.id,
+        type: incident.type,
+        severity: incident.severity,
+        reason
+      });
+    });
     this.setupDefaultPlaybooks();
+  }
+
+  /**
+   * Build a stable fingerprint for a detection so repeated detections of the
+   * same condition map to the same incident.
+   */
+  buildFingerprint(ruleId, principal) {
+    const rule = ruleId || 'UNKNOWN_RULE';
+    const who = principal || 'anonymous';
+    return crypto
+      .createHash('sha256')
+      .update(`${rule}:${who}`)
+      .digest('hex');
+  }
+
+  _severityRank(severity) {
+    return SEVERITY_RANK[String(severity || '').toUpperCase()] || 0;
+  }
+
+  /**
+   * Record a security detection. Repeated detections of the same condition
+   * within the dedupe window are attached to the existing open incident as
+   * updates instead of opening a new incident or paging again. A page is only
+   * sent when the incident is first created or when severity increases.
+   */
+  async reportDetection({
+    ruleId,
+    principal,
+    type,
+    severity,
+    description,
+    affectedSystems = [],
+    timestamp = new Date()
+  }) {
+    const fingerprint = this.buildFingerprint(ruleId, principal);
+    const now = timestamp instanceof Date ? timestamp : new Date(timestamp);
+    const windowStart = new Date(now.getTime() - this.dedupeWindowMs);
+
+    const existing = await prisma.securityIncident.findFirst({
+      where: {
+        fingerprint,
+        status: 'OPEN',
+        lastOccurredAt: { gte: windowStart }
+      },
+      include: {
+        actions: true,
+        notes: true
+      },
+      orderBy: { lastOccurredAt: 'desc' }
+    });
+
+    if (!existing) {
+      const incidentId = `INC-${crypto.randomBytes(16).toString('hex')}`;
+      const playbook = this.responsePlaybooks.get(type);
+
+      const created = await prisma.securityIncident.create({
+        data: {
+          incidentId,
+          type,
+          severity,
+          description,
+          affectedSystems,
+          playbook: playbook?.actions || [],
+          status: 'OPEN',
+          fingerprint,
+          occurrenceCount: 1,
+          lastOccurredAt: now
+        },
+        include: {
+          actions: true,
+          notes: true
+        }
+      });
+
+      const formatted = this._formatIncident(created);
+      await this.notifier(formatted, 'created');
+      return formatted;
+    }
+
+    const previousRank = this._severityRank(existing.severity);
+    const newRank = this._severityRank(severity);
+    const escalated = newRank > previousRank;
+
+    const updated = await prisma.securityIncident.update({
+      where: { incidentId: existing.incidentId },
+      data: {
+        occurrenceCount: (existing.occurrenceCount || 1) + 1,
+        lastOccurredAt: now,
+        updatedAt: now,
+        ...(escalated ? { severity } : {})
+      },
+      include: {
+        actions: true,
+        notes: true
+      }
+    });
+
+    await prisma.incidentNote.create({
+      data: {
+        incidentId: existing.id,
+        content: `Occurrence #${updated.occurrenceCount}: ${description || type}`,
+        timestamp: now
+      }
+    });
+
+    const formatted = this._formatIncident(updated);
+    if (escalated) {
+      await this.notifier(formatted, 'escalated');
+    }
+    return formatted;
+  }
+
+  /**
+   * Auto-resolve open incidents that have been quiet for longer than the
+   * configured quiet period.
+   */
+  async autoResolveStaleIncidents(now = new Date()) {
+    const cutoff = new Date(now.getTime() - this.quietPeriodMs);
+    const stale = await prisma.securityIncident.findMany({
+      where: {
+        status: 'OPEN',
+        lastOccurredAt: { lt: cutoff }
+      }
+    });
+
+    const resolved = [];
+    for (const incident of stale) {
+      const updated = await prisma.securityIncident.update({
+        where: { incidentId: incident.incidentId },
+        data: {
+          status: 'RESOLVED',
+          resolvedAt: now,
+          updatedAt: now
+        },
+        include: {
+          actions: true,
+          notes: true
+        }
+      });
+      resolved.push(this._formatIncident(updated));
+    }
+
+    return resolved;
   }
 
   setupDefaultPlaybooks() {
@@ -253,6 +416,11 @@ class IncidentResponse {
       description: incident.description,
       affectedSystems: incident.affectedSystems,
       status: incident.status,
+      fingerprint: incident.fingerprint,
+      occurrenceCount: incident.occurrenceCount ?? 1,
+      lastOccurredAt: incident.lastOccurredAt
+        ? incident.lastOccurredAt.toISOString()
+        : incident.createdAt.toISOString(),
       createdAt: incident.createdAt.toISOString(),
       updatedAt: incident.updatedAt.toISOString(),
       playbook: incident.playbook,
@@ -265,4 +433,5 @@ class IncidentResponse {
   }
 }
 
+export { IncidentResponse };
 export default new IncidentResponse();
