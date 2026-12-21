@@ -3,6 +3,7 @@ import apiClient from '../api/client.js';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useRef } from 'react';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import { PasskeyRecovery } from './Biometrics';
 
 const STEPS = ['phrase', 'contacts', 'recover'];
 
@@ -187,6 +188,9 @@ export function AccountRecovery() {
               {loading ? 'Generating…' : 'Generate Recovery Phrase'}
             </button>
           )}
+          <div style={{ marginTop: 20, paddingTop: 16, borderTop: '1px solid #e5e7eb' }}>
+            <PasskeyRecovery recoveryShare={phrase || undefined} />
+          </div>
         </div>
       )}
 

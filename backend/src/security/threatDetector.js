@@ -9,7 +9,12 @@ class ThreatDetector {
       failedLoginAttempts: 5,
       failedLoginWindow: 15 * 60 * 1000, // 15 minutes
       rapidRequests: 100,
-      rapidRequestWindow: 60 * 1000 // 1 minute
+      rapidRequestWindow: 60 * 1000, // 1 minute
+      // Impossible-travel tuning: minimum time delta (ms) used when computing
+      // implied travel speed, and the distance (km) below which a location
+      // change is treated as benign (e.g. same-city VPN switches).
+      minTravelTimeDeltaMs: 1000,
+      impossibleTravelDistanceKm: 100
     };
 
     // Periodically prune inactive IPs so memory stays bounded under
@@ -102,6 +107,73 @@ class ThreatDetector {
     return { blocked: false };
   }
 
+  /**
+   * Compute the great-circle distance in km between two { lat, lng } points.
+   * Returns null when either point is missing or invalid.
+   */
+  calculateDistanceKm(from, to) {
+    if (!from || !to) return null;
+    const { lat: lat1, lng: lng1 } = from;
+    const { lat: lat2, lng: lng2 } = to;
+    if (![lat1, lng1, lat2, lng2].every(v => typeof v === 'number' && Number.isFinite(v))) {
+      return null;
+    }
+
+    const toRad = deg => (deg * Math.PI) / 180;
+    const R = 6371; // Earth radius in km
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return R * c;
+  }
+
+  /**
+   * Detect impossible travel between two logins.
+   * Same-timestamp (or sub-second) logins are clamped to a minimum time floor
+   * so the implied speed is always finite, and only flagged when the distance
+   * exceeds the configured threshold.
+   */
+  detectImpossibleTravel(previousLogin, currentLogin) {
+    if (!previousLogin || !currentLogin) return null;
+
+    const distanceKm = this.calculateDistanceKm(
+      previousLogin.location,
+      currentLogin.location
+    );
+    if (distanceKm === null) return null;
+
+    const rawDeltaMs = Math.abs(
+      (currentLogin.timestamp ?? 0) - (previousLogin.timestamp ?? 0)
+    );
+    const deltaMs = Math.max(rawDeltaMs, this.thresholds.minTravelTimeDeltaMs);
+    const speedKmh = distanceKm / (deltaMs / (60 * 60 * 1000));
+
+    if (!Number.isFinite(speedKmh)) {
+      return null;
+    }
+
+    console.log(
+      `[ThreatDetector] impossible-travel check: distance=${distanceKm.toFixed(2)}km ` +
+        `delta=${rawDeltaMs}ms (clamped=${deltaMs}ms) speed=${speedKmh.toFixed(2)}km/h`
+    );
+
+    if (distanceKm <= this.thresholds.impossibleTravelDistanceKm) {
+      return null;
+    }
+
+    return {
+      type: 'IMPOSSIBLE_TRAVEL',
+      severity: 'HIGH',
+      message: 'Impossible travel detected between logins',
+      distanceKm,
+      deltaMs,
+      speedKmh
+    };
+  }
+
   detectAnomalousActivity(userId, activity) {
     const threats = [];
 
@@ -113,6 +185,17 @@ class ThreatDetector {
           severity: 'MEDIUM',
           message: 'Unusual location change detected'
         });
+      }
+    }
+
+    // Detect impossible travel when both logins carry location + timestamp data
+    if (activity.previousLogin && activity.currentLogin) {
+      const travelThreat = this.detectImpossibleTravel(
+        activity.previousLogin,
+        activity.currentLogin
+      );
+      if (travelThreat) {
+        threats.push(travelThreat);
       }
     }
 

@@ -5,6 +5,15 @@ import { sendEmail } from '../notifications/channels/email.js';
 
 const LOCKOUT_THRESHOLD = 5;
 const DEFAULT_LOCKOUT_DURATION_MS = 30 * 60 * 1000; // 30 minutes
+// Per account/IP pair: lock the pair quickly so a single attacker cannot
+// keep hammering an account from one address.
+const PAIR_LOCKOUT_THRESHOLD = 5;
+// Global per account: higher threshold so distributed attempts across many
+// IPs still lock the account, while a NAT-wide burst from one IP cannot lock
+// unrelated accounts.
+const ACCOUNT_LOCKOUT_THRESHOLD = 15;
+const LOCKOUT_THRESHOLD = PAIR_LOCKOUT_THRESHOLD;
+const LOCKOUT_DURATION_MS = 30 * 60 * 1000; // 30 minutes
 const FAILED_ATTEMPT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const IP_BLOCK_DURATION_MS = 60 * 60 * 1000; // 1 hour
 
@@ -124,12 +133,67 @@ async function atomicIncrFailedAttempt(redis, key) {
   return next;
 }
 
+// ── Key helpers ──────────────────────────────────────────────────────────────
+
+function accountCounterKey(username) {
+  return `failed_login:${username}`;
+}
+
+function pairCounterKey(username, ipAddress) {
+  return `failed_login_pair:${username}:${ipAddress}`;
+}
+
+function accountLockKey(username) {
+  return `account_locked:${username}`;
+}
+
+function pairLockKey(username, ipAddress) {
+  return `account_ip_locked:${username}:${ipAddress}`;
+}
+
+/**
+ * Record an audit event describing which counter fired a lockout.
+ * Written both to the structured logger and the suspicious_patterns store.
+ */
+async function recordLockoutAudit(redis, { counter, username, ipAddress, attempts, threshold }) {
+  const event = {
+    type: 'LOGIN_LOCKOUT',
+    counter, // 'pair' | 'account'
+    username,
+    ipAddress,
+    attempts,
+    threshold,
+    timestamp: new Date().toISOString(),
+  };
+
+  logger.warn(
+    { ...event },
+    counter === 'pair'
+      ? 'Account/IP pair locked due to excessive failed login attempts'
+      : 'Account locked due to excessive failed login attempts across IPs',
+  );
+
+  try {
+    const patternKey = 'suspicious_patterns';
+    const patterns = (await redis.get(patternKey)) || [];
+    patterns.push(event);
+    if (patterns.length > 1000) {
+      patterns.shift();
+    }
+    await redis.set(patternKey, patterns, 24 * 60 * 60); // 24 hours TTL
+  } catch (err) {
+    logger.error({ err, username, ipAddress }, 'Failed to record lockout audit event');
+  }
+}
+
 // ── Public API ───────────────────────────────────────────────────────────────
 
 export async function recordFailedLogin(username, ipAddress) {
   const redis = await initRedis();
-  const key = `failed_login:${username}`;
-  const lockoutKey = `account_locked:${username}`;
+  const acctKey = accountCounterKey(username);
+  const pairKey = pairCounterKey(username, ipAddress);
+  const acctLockKey = accountLockKey(username);
+  const pairLock = pairLockKey(username, ipAddress);
 
   // Check if IP is blocked
   const ipBlocked = await isIPBlocked(ipAddress);
@@ -137,33 +201,76 @@ export async function recordFailedLogin(username, ipAddress) {
     return { locked: true, reason: 'IP address is temporarily blocked', ipBlocked: true };
   }
 
-  // Check if account is already locked
-  const isLocked = await redis.get(lockoutKey);
+  // Check if the account is already globally locked
+  const isLocked = await redis.get(acctLockKey);
   if (isLocked) {
-    return { locked: true, reason: 'Account is temporarily locked' };
+    return { locked: true, reason: 'Account is temporarily locked', counter: 'account' };
   }
 
-  // Atomically increment the counter — no read-modify-write race possible
-  const attemptCount = await atomicIncrFailedAttempt(redis, key);
+  // Check if this account/IP pair is already locked
+  const isPairLocked = await redis.get(pairLock);
+  if (isPairLocked) {
+    return {
+      locked: true,
+      reason: 'Too many failed attempts from this IP for this account',
+      counter: 'pair',
+    };
+  }
 
-  if (attemptCount >= LOCKOUT_THRESHOLD) {
+  // Atomically increment both counters — no read-modify-write race possible
+  const pairCount = await atomicIncrFailedAttempt(redis, pairKey);
+  const accountCount = await atomicIncrFailedAttempt(redis, acctKey);
+
+  // 1. Pair counter: lock only this account/IP pair (and block the IP)
+  if (pairCount >= PAIR_LOCKOUT_THRESHOLD) {
     const now = Date.now();
     const lockoutDurationMs = getLockoutDuration();
 
-    // Lock the account
     await redis.set(
       lockoutKey,
       { lockedAt: now, ipAddress },
       Math.ceil(lockoutDurationMs / 1000),
+      pairLock,
+      { lockedAt: now, ipAddress, attempts: pairCount },
+      Math.ceil(LOCKOUT_DURATION_MS / 1000),
     );
 
-    // Also block the originating IP
+    // Block the originating IP — this does not affect other accounts
     await blockIP(ipAddress, `Excessive failed login attempts for ${username}`);
 
-    logger.warn(
-      { username, ipAddress, attempts: attemptCount },
-      'Account locked due to excessive failed login attempts',
+    await recordLockoutAudit(redis, {
+      counter: 'pair',
+      username,
+      ipAddress,
+      attempts: pairCount,
+      threshold: PAIR_LOCKOUT_THRESHOLD,
+    });
+
+    return {
+      locked: true,
+      reason: 'Too many failed attempts from this IP for this account',
+      counter: 'pair',
+      attempts: pairCount,
+    };
+  }
+
+  // 2. Global account counter: lock the account across all IPs
+  if (accountCount >= ACCOUNT_LOCKOUT_THRESHOLD) {
+    const now = Date.now();
+
+    await redis.set(
+      acctLockKey,
+      { lockedAt: now, ipAddress, attempts: accountCount },
+      Math.ceil(LOCKOUT_DURATION_MS / 1000),
     );
+
+    await recordLockoutAudit(redis, {
+      counter: 'account',
+      username,
+      ipAddress,
+      attempts: accountCount,
+      threshold: ACCOUNT_LOCKOUT_THRESHOLD,
+    });
 
     // Send email notification to the account holder
     try {
@@ -177,6 +284,9 @@ export async function recordFailedLogin(username, ipAddress) {
             `Your account has been temporarily locked after ${attemptCount} failed ` +
             `login attempts from IP ${ipAddress}.\n\n` +
             `It will unlock at ${new Date(now + lockoutDurationMs).toISOString()}.\n\n` +
+            `Your account has been temporarily locked after ${accountCount} failed ` +
+            `login attempts from multiple IP addresses (most recent: ${ipAddress}).\n\n` +
+            `It will unlock at ${new Date(now + LOCKOUT_DURATION_MS).toISOString()}.\n\n` +
             `If this was not you, please contact support immediately.`,
         });
       }
@@ -184,34 +294,65 @@ export async function recordFailedLogin(username, ipAddress) {
       logger.error({ err, username }, 'Failed to send account lockout email');
     }
 
-    return { locked: true, reason: 'Account locked due to too many failed attempts' };
+    return {
+      locked: true,
+      reason: 'Account locked due to too many failed attempts',
+      counter: 'account',
+      attempts: accountCount,
+    };
   }
 
-  return { locked: false, attempts: attemptCount };
+  return { locked: false, attempts: accountCount, pairAttempts: pairCount };
 }
 
-export async function isAccountLocked(username) {
+export async function isAccountLocked(username, ipAddress) {
   const redis = await initRedis();
-  const lockoutKey = `account_locked:${username}`;
-  const lockoutData = await redis.get(lockoutKey);
-  return !!lockoutData;
+  const lockoutData = await redis.get(accountLockKey(username));
+  if (lockoutData) {
+    return true;
+  }
+  if (ipAddress) {
+    const pairData = await redis.get(pairLockKey(username, ipAddress));
+    if (pairData) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function unlockAccount(username) {
   const redis = await initRedis();
-  const lockoutKey = `account_locked:${username}`;
-  const failedKey = `failed_login:${username}`;
 
-  await redis.delete(lockoutKey);
-  await redis.delete(failedKey);
+  await redis.delete(accountLockKey(username));
+  await redis.delete(accountCounterKey(username));
+
+  // Clear any per-IP pair locks/counters for this account
+  const pairLockPrefix = `account_ip_locked:${username}:`;
+  const pairCounterPrefix = `failed_login_pair:${username}:`;
+  try {
+    if (redis.client && typeof redis.client.scanIterator === 'function') {
+      for (const prefix of [pairLockPrefix, pairCounterPrefix]) {
+        for await (const key of redis.client.scanIterator({ MATCH: `${prefix}*`, COUNT: 100 })) {
+          await redis.delete(key);
+        }
+      }
+    }
+  } catch (err) {
+    logger.error({ err, username }, 'Failed to clear per-IP lockout keys');
+  }
 
   logger.info({ username }, 'Account manually unlocked');
 }
 
-export async function clearFailedAttempts(username) {
+export async function clearFailedAttempts(username, ipAddress) {
   const redis = await initRedis();
-  const failedKey = `failed_login:${username}`;
-  await redis.delete(failedKey);
+
+  await redis.delete(accountCounterKey(username));
+
+  if (ipAddress) {
+    await redis.delete(pairCounterKey(username, ipAddress));
+    await redis.delete(pairLockKey(username, ipAddress));
+  }
 }
 
 /**
@@ -221,6 +362,13 @@ export async function clearFailedAttempts(username) {
 export async function recordSuccessfulLogin(username) {
   await clearFailedAttempts(username);
   logger.info({ username }, 'Failed login attempts cleared after successful login');
+}
+
+export function getLockoutThresholds() {
+  return {
+    pair: PAIR_LOCKOUT_THRESHOLD,
+    account: ACCOUNT_LOCKOUT_THRESHOLD,
+  };
 }
 
 // ── Unified Brute-Force Protection (IP-based) ─────────────────────────────────
