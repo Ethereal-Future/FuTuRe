@@ -49,11 +49,15 @@ let lastFetchAt = 0;
 const dexCache = new Map();
 const lastRates = new Map(); // for change detection
 
+// Provenance of the most recent quote served per pair  { key: { fetchedAt, provider } }
+const quoteMeta = new Map();
+
 // Clear cache when config changes (e.g., STELLAR_NETWORK switches)
 onConfigChange(() => {
   matrix = null;
   dexCache.clear();
   lastRates.clear();
+  quoteMeta.clear();
   lastFetchAt = 0;
   redisBackend.delete(RATES_REDIS_KEY).catch(() => {});
   logger.info('exchangeRate.cache.cleared', { reason: 'config reload' });
@@ -177,7 +181,10 @@ function rateFromMatrix(m, from, to) {
 async function fetchFromStellarDex(from, to) {
   const key = cacheKey(from, to);
   const cached = dexCache.get(key);
-  if (cached && Date.now() - cached.fetchedAt <= CACHE_TTL_MS) return cached.rate;
+  if (cached && Date.now() - cached.fetchedAt <= CACHE_TTL_MS) {
+    quoteMeta.set(key, { fetchedAt: cached.fetchedAt, provider: 'stellar-dex' });
+    return cached.rate;
+  }
 
   try {
     const fromAsset =
@@ -188,7 +195,9 @@ async function fetchFromStellarDex(from, to) {
     const rate = orderbook.asks?.[0]?.price ? parseFloat(orderbook.asks[0].price) : null;
     if (rate != null) {
       logger.debug('exchangeRate.stellarDex', { from, to, rate });
-      dexCache.set(key, { rate, fetchedAt: Date.now() });
+      const fetchedAt = Date.now();
+      dexCache.set(key, { rate, fetchedAt });
+      quoteMeta.set(key, { fetchedAt, provider: 'stellar-dex' });
       notifyIfChanged(from, to, rate);
     }
     return rate;
@@ -211,12 +220,48 @@ async function fetchFromStellarDex(from, to) {
  * @returns {Promise<number|null>} Exchange rate, or null if no source could produce one
  */
 export async function getRate(from, to) {
-  if (from === to) return 1;
+  const result = await getRateWithMetadata(from, to);
+  return result ? result.rate : null;
+}
 
-  const rate = rateFromMatrix(await getMatrix(), from, to);
-  if (rate != null) return rate;
+/**
+ * Like {@link getRate}, but also reports where the quote came from and how old
+ * it is, so callers can distinguish a live quote from a cached fallback.
+ * @param {string} from - Source asset code (e.g. "XLM", "USDC")
+ * @param {string} to - Target asset/fiat code (e.g. "USD")
+ * @returns {Promise<{rate: number, fetchedAt: number, provider: string, stale: boolean}|null>}
+ *   Quote with provenance, or null if no source could produce one
+ */
+export async function getRateWithMetadata(from, to) {
+  if (from === to) {
+    const now = Date.now();
+    return { rate: 1, fetchedAt: now, provider: 'identity', stale: false };
+  }
 
-  return fetchFromStellarDex(from, to);
+  const key = cacheKey(from, to);
+  const m = await getMatrix();
+  const rate = rateFromMatrix(m, from, to);
+  if (rate != null) {
+    const fetchedAt = m.fetchedAt;
+    quoteMeta.set(key, { fetchedAt, provider: 'coingecko' });
+    return {
+      rate,
+      fetchedAt,
+      provider: 'coingecko',
+      stale: Date.now() - fetchedAt > CACHE_TTL_MS,
+    };
+  }
+
+  const dexRate = await fetchFromStellarDex(from, to);
+  if (dexRate == null) return null;
+
+  const meta = quoteMeta.get(key) || { fetchedAt: Date.now(), provider: 'stellar-dex' };
+  return {
+    rate: dexRate,
+    fetchedAt: meta.fetchedAt,
+    provider: meta.provider,
+    stale: Date.now() - meta.fetchedAt > CACHE_TTL_MS,
+  };
 }
 
 /**
