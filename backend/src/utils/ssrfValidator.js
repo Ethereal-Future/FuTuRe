@@ -1,50 +1,154 @@
 import dns from 'node:dns';
 import net from 'node:net';
 
-function isPrivateOrReservedIp(ip) {
-  const type = net.isIP(ip);
+function normalizeIp(input) {
+  let value = String(input || '').trim().toLowerCase();
+  if (value.startsWith('[') && value.endsWith(']')) {
+    value = value.slice(1, -1);
+  }
+  const zoneIndex = value.indexOf('%');
+  if (zoneIndex !== -1) {
+    value = value.slice(0, zoneIndex);
+  }
+  return value;
+}
+
+function parseIpv4(value) {
+  const parts = value.split('.');
+  if (parts.length !== 4) return null;
+  const octets = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet < 0 || octet > 255) return null;
+    octets.push(octet);
+  }
+  return octets;
+}
+
+function parseIpv6(value) {
+  if (!value.includes(':')) return null;
+  const doubleColon = value.indexOf('::');
+  if (doubleColon !== -1 && value.indexOf('::', doubleColon + 2) !== -1) return null;
+
+  let head;
+  let tail;
+  if (doubleColon === -1) {
+    head = value.split(':');
+    tail = [];
+  } else {
+    const headPart = value.slice(0, doubleColon);
+    const tailPart = value.slice(doubleColon + 2);
+    head = headPart ? headPart.split(':') : [];
+    tail = tailPart ? tailPart.split(':') : [];
+  }
+
+  const expandGroups = (groups) => {
+    const result = [];
+    for (let i = 0; i < groups.length; i += 1) {
+      const group = groups[i];
+      if (group.includes('.')) {
+        if (i !== groups.length - 1) return null;
+        const octets = parseIpv4(group);
+        if (!octets) return null;
+        result.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+        result.push(parseInt(group, 16));
+      }
+    }
+    return result;
+  };
+
+  const headGroups = expandGroups(head);
+  const tailGroups = expandGroups(tail);
+  if (!headGroups || !tailGroups) return null;
+
+  const total = headGroups.length + tailGroups.length;
+  if (doubleColon === -1) {
+    if (total !== 8) return null;
+    return [...headGroups, ...tailGroups];
+  }
+  if (total > 7) return null;
+  const missing = 8 - total;
+  return [...headGroups, ...new Array(missing).fill(0), ...tailGroups];
+}
+
+function ipv4FromGroups(groups, offset) {
+  return `${groups[offset] >> 8}.${groups[offset] & 0xff}.${groups[offset + 1] >> 8}.${groups[offset + 1] & 0xff}`;
+}
+
+function isPrivateOrReservedIpv4(ip) {
+  const octets = parseIpv4(ip);
+  if (!octets) return true;
+  const [a, b] = octets;
+  if (a === 127) return true;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 0) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isPrivateOrReservedIpv6(groups) {
+  const allZero = groups.every((group) => group === 0);
+  if (allZero) return true;
+  if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return true;
+
+  // IPv4-mapped ::ffff:0:0/96
+  if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
+    return isPrivateOrReservedIpv4(ipv4FromGroups(groups, 6));
+  }
+  // IPv4-compatible ::/96 (deprecated but still routable on some stacks)
+  if (groups.slice(0, 6).every((group) => group === 0)) {
+    return isPrivateOrReservedIpv4(ipv4FromGroups(groups, 6));
+  }
+
+  // Unique-local fc00::/7
+  if ((groups[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local fe80::/10
+  if ((groups[0] & 0xffc0) === 0xfe80) return true;
+  // Site-local fec0::/10 (deprecated)
+  if ((groups[0] & 0xffc0) === 0xfec0) return true;
+  // Multicast ff00::/8
+  if ((groups[0] & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+export function isPrivateOrReservedIp(ip) {
+  const normalized = normalizeIp(ip);
+  const type = net.isIP(normalized);
   if (type === 4) {
-    const [a, b] = ip.split('.').map(Number);
-    if (a === 127) return true;
-    if (a === 10) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 0) return true;
-    if (a >= 224) return true;
-    return false;
+    return isPrivateOrReservedIpv4(normalized);
   }
   if (type === 6) {
-    const lower = ip.toLowerCase();
-    if (lower === '::1' || lower === '::') return true;
-    if (lower.startsWith('fe80:')) return true;
-    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
-    if (lower.startsWith('::ffff:')) {
-      const v4 = lower.slice('::ffff:'.length);
-      if (net.isIP(v4) === 4) return isPrivateOrReservedIp(v4);
-    }
-    return false;
+    const groups = parseIpv6(normalized);
+    if (!groups) return true;
+    return isPrivateOrReservedIpv6(groups);
   }
   return true;
 }
 
 async function resolvePublicAddresses(hostname, lookup = dns.promises.lookup) {
-  if (net.isIP(hostname)) {
-    if (isPrivateOrReservedIp(hostname)) {
+  const normalizedHostname = normalizeIp(hostname);
+  if (net.isIP(normalizedHostname)) {
+    if (isPrivateOrReservedIp(normalizedHostname)) {
       const err = new Error('hostname resolves to a private, loopback, or link-local address');
       err.status = 400;
       throw err;
     }
-    return [hostname];
+    return [normalizedHostname];
   }
 
-  const resolved = await lookup(hostname, { all: true, verbatim: true }).catch(() => null);
+  const resolved = await lookup(normalizedHostname, { all: true, verbatim: true }).catch(() => null);
   if (!resolved || resolved.length === 0) {
     const err = new Error('hostname could not be resolved');
     err.status = 400;
     throw err;
   }
-  const addresses = resolved.map((entry) => entry.address);
+  const addresses = resolved.map((entry) => normalizeIp(entry.address));
   if (addresses.some(isPrivateOrReservedIp)) {
     const err = new Error('hostname resolves to a private, loopback, or link-local address');
     err.status = 400;
@@ -83,7 +187,7 @@ export async function validatePublicHttpsUrl(
     throw err;
   }
 
-  const hostname = parsed.hostname.toLowerCase();
+  const hostname = normalizeIp(parsed.hostname);
   const addresses = await resolvePublicAddresses(hostname, lookup);
   return {
     parsed,
@@ -124,7 +228,7 @@ export async function validatePublicDomain(domain, { lookup = dns.promises.looku
     throw err;
   }
 
-  const hostname = parsed.hostname.toLowerCase();
+  const hostname = normalizeIp(parsed.hostname);
   const addresses = await resolvePublicAddresses(hostname, lookup);
   return { hostname, dnsPin: { hostname, addresses } };
 }
@@ -132,9 +236,10 @@ export async function validatePublicDomain(domain, { lookup = dns.promises.looku
 export async function assertDnsPin(dnsPin, { lookup = dns.promises.lookup } = {}) {
   if (!dnsPin?.hostname || !Array.isArray(dnsPin.addresses)) return;
   const latest = await resolvePublicAddresses(dnsPin.hostname, lookup);
+  const pinned = dnsPin.addresses.map((address) => normalizeIp(address));
   if (
-    latest.length !== dnsPin.addresses.length ||
-    latest.some((address, index) => address !== dnsPin.addresses[index])
+    latest.length !== pinned.length ||
+    latest.some((address, index) => address !== pinned[index])
   ) {
     const err = new Error('hostname DNS changed during request validation');
     err.status = 400;

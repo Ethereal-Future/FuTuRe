@@ -11,10 +11,49 @@ import {
 } from '../webhooks/store.js';
 import { webhookSignatureMiddleware } from '../webhooks/verifySignature.js';
 import { validateWebhookUrl } from '../webhooks/urlValidator.js';
+import { ssrfValidator } from '../security/ssrfValidator.js';
 import prisma from '../db/client.js';
 import logger from '../config/logger.js';
 
 const router = express.Router();
+
+/**
+ * Validate a user-supplied webhook target URL against the SSRF validator.
+ * Blocks loopback, link-local, private-range and metadata addresses, as well
+ * as non-HTTPS targets when running in production.
+ *
+ * @param {string} url
+ * @returns {Promise<{ valid: boolean, error?: string }>}
+ */
+async function validateWebhookTargetUrl(url) {
+  const validation = await validateWebhookUrl(url);
+  if (!validation.valid) {
+    return validation;
+  }
+
+  const isProduction = process.env.NODE_ENV === 'production';
+  if (isProduction) {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return { valid: false, error: 'Invalid webhook URL' };
+    }
+    if (parsed.protocol !== 'https:') {
+      return { valid: false, error: 'Webhook URL must use HTTPS in production' };
+    }
+  }
+
+  const ssrfResult = await ssrfValidator(url);
+  if (ssrfResult && ssrfResult.valid === false) {
+    return { valid: false, error: ssrfResult.error || 'Webhook URL is not allowed' };
+  }
+  if (ssrfResult === false) {
+    return { valid: false, error: 'Webhook URL is not allowed' };
+  }
+
+  return { valid: true };
+}
 
 /**
  * @swagger
@@ -52,7 +91,7 @@ router.post('/', requireAuth, async (req, res) => {
 
   if (!url) return res.status(400).json({ error: 'url is required' });
 
-  const validation = await validateWebhookUrl(url);
+  const validation = await validateWebhookTargetUrl(url);
   if (!validation.valid) {
     return res.status(400).json({ error: validation.error });
   }
