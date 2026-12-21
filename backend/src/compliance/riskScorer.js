@@ -27,6 +27,44 @@ const HIGH_RISK_JURISDICTIONS = new Set([
 const GRAPH_MAX_HOPS = 2;
 const GRAPH_RECENT_TX_LIMIT = 200;
 
+// Documented neutral defaults used when a signal is missing/invalid.
+const SIGNAL_DEFAULTS = {
+  amount: 0,
+  timestamp: 0,
+  senderId: '',
+  counterpartyCountry: '',
+  senderCountry: '',
+};
+
+function toFiniteNumber(value, fallback = 0) {
+  const num = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function clampScore(value) {
+  const num = toFiniteNumber(value, 0);
+  return Math.min(100, Math.max(0, num));
+}
+
+function normalizeWeights(weights) {
+  const entries = Object.entries(weights || {});
+  const sanitized = {};
+  for (const [k, v] of entries) {
+    sanitized[k] = toFiniteNumber(v, 0);
+  }
+  const sum = Object.values(sanitized).reduce((a, b) => a + b, 0);
+  // Validate weight configuration: if weights are expressed as fractions they must sum to 1.
+  // For point-based weights (legacy) we keep them as-is but still require a positive finite sum.
+  if (!Number.isFinite(sum) || sum <= 0) {
+    throw new Error('Invalid risk weights: sum must be a positive finite number');
+  }
+  const isFractional = sum > 0 && sum <= 1.000001;
+  if (isFractional && Math.abs(sum - 1) > 0.000001) {
+    throw new Error(`Invalid risk weights: fractional weights must sum to 1 (got ${sum})`);
+  }
+  return { weights: sanitized, sum, isFractional };
+}
+
 // Lazily resolved optional dependencies so the scorer can run standalone.
 async function loadOptional(modulePath) {
   try {
@@ -46,43 +84,73 @@ const RISK_LEVELS = [
 
 class RiskScorer {
   async scoreTransaction(tx, amlAlerts = []) {
+    const safeTx = tx && typeof tx === 'object' ? tx : {};
+    const { weights: safeWeights, isFractional } = normalizeWeights(RISK_WEIGHTS);
     let score = 0;
     const factors = [];
-    const addFactor = (name, weight, detail) => {
-      if (!weight) return;
-      score += weight;
-      factors.push({ name, weight, detail });
+    const addFactor = (name, weight, detail, meta = {}) => {
+      const safeWeight = toFiniteNumber(weight, 0);
+      if (!safeWeight) return;
+      const contribution = isFractional ? safeWeight * 100 : safeWeight;
+      score += contribution;
+      factors.push({
+        name,
+        weight: safeWeight,
+        contribution: toFiniteNumber(contribution, 0),
+        detail,
+        ...meta,
+      });
     };
 
     // AML rule contributions
-    for (const alert of amlAlerts) {
-      addFactor(alert.ruleId || 'AML_ALERT', RISK_WEIGHTS[alert.ruleId] || 10, alert.message || 'AML rule triggered');
+    for (const alert of (Array.isArray(amlAlerts) ? amlAlerts : [])) {
+      const ruleId = alert?.ruleId || 'AML_ALERT';
+      const fallbackWeight = 10;
+      const weight = Object.prototype.hasOwnProperty.call(safeWeights, ruleId)
+        ? safeWeights[ruleId]
+        : fallbackWeight;
+      addFactor(ruleId, weight, alert?.message || 'AML rule triggered', { source: 'aml' });
     }
 
-    // KYC status contribution
-    const verified = await kycCollector.isVerified(tx.senderId);
-    if (!verified) addFactor('UNVERIFIED_USER', 20, 'Sender KYC not verified');
+    // KYC status contribution (missing sender treated as unverified/default-risk signal)
+    const senderId = safeTx.senderId ?? SIGNAL_DEFAULTS.senderId;
+    let verified = false;
+    try {
+      verified = senderId ? await kycCollector.isVerified(senderId) : false;
+    } catch {
+      verified = false; // missing/errored KYC signal degrades to documented default (unverified)
+    }
+    if (!verified) addFactor('UNVERIFIED_USER', 20, 'Sender KYC not verified or unavailable', { source: 'kyc', defaulted: !senderId });
 
     // Sanctions contribution
-    const record = await kycCollector.getKYCRecord(tx.senderId);
+    let record = null;
+    try {
+      record = senderId ? await kycCollector.getKYCRecord(senderId) : null;
+    } catch {
+      record = null;
+    }
     if (record) {
-      const sanctioned = await sanctionsChecker.check(record.fullName, record.nationality);
-      if (sanctioned.hit) addFactor('SANCTIONS_HIT', 50, 'Sender matched sanctions list');
+      try {
+        const sanctioned = await sanctionsChecker.check(record.fullName, record.nationality);
+        if (sanctioned && sanctioned.hit) addFactor('SANCTIONS_HIT', 50, 'Sender matched sanctions list', { source: 'sanctions' });
+      } catch {
+        // missing sanctions signal degrades to neutral default (no hit)
+      }
     }
 
     // (a) Transaction velocity in the 24h window
-    const velocity = await this._evaluateVelocity(tx);
-    for (const f of velocity) addFactor(f.name, f.weight, f.detail);
+    const velocity = await this._evaluateVelocity({ ...safeTx, senderId, amount: toFiniteNumber(safeTx.amount, SIGNAL_DEFAULTS.amount) });
+    for (const f of velocity) addFactor(f.name, f.weight, f.detail, { source: 'velocity' });
 
     // (b) Geographic anomaly rules
-    const geo = await this._evaluateGeography(tx, record);
-    for (const f of geo) addFactor(f.name, f.weight, f.detail);
+    const geo = await this._evaluateGeography(safeTx, record);
+    for (const f of geo) addFactor(f.name, f.weight, f.detail, { source: 'geography' });
 
     // (c) 2-hop counterparty graph exposure to high-risk addresses
-    const graph = await this._evaluateCounterpartyGraph(tx);
-    for (const f of graph) addFactor(f.name, f.weight, f.detail);
+    const graph = await this._evaluateCounterpartyGraph(safeTx);
+    for (const f of graph) addFactor(f.name, f.weight, f.detail, { source: 'graph' });
 
-    score = Math.min(Math.max(score, 0), 100);
+    score = clampScore(score);
     const level = RISK_LEVELS.find(l => score <= l.max)?.label || 'CRITICAL';
 
     return { score, level, factors };
@@ -95,30 +163,34 @@ class RiskScorer {
     const windowStart = now - THRESHOLDS.VELOCITY_WINDOW_MS;
 
     let recent = [];
-    if (txStore && typeof txStore.findRecentBySender === 'function') {
-      recent = await txStore.findRecentBySender(tx.senderId, windowStart);
-    } else if (txStore && typeof txStore.findBySender === 'function') {
-      recent = (await txStore.findBySender(tx.senderId)) || [];
+    try {
+      if (txStore && typeof txStore.findRecentBySender === 'function') {
+        recent = await txStore.findRecentBySender(tx.senderId, windowStart);
+      } else if (txStore && typeof txStore.findBySender === 'function') {
+        recent = (await txStore.findBySender(tx.senderId)) || [];
+      }
+    } catch {
+      recent = []; // missing velocity signal degrades to neutral default
     }
-    recent = (recent || []).filter(t => {
-      const ts = new Date(t.timestamp || t.createdAt || 0).getTime();
-      return ts >= windowStart;
+    recent = (Array.isArray(recent) ? recent : []).filter(t => {
+      const ts = new Date(t?.timestamp || t?.createdAt || 0).getTime();
+      return Number.isFinite(ts) && ts >= windowStart;
     });
 
     const count = recent.length + 1;
-    const totalAmount = recent.reduce((sum, t) => sum + Number(t.amount || 0), 0) + Number(tx.amount || 0);
+    const totalAmount = recent.reduce((sum, t) => sum + toFiniteNumber(t?.amount, 0), 0) + toFiniteNumber(tx?.amount, 0);
 
     if (count > THRESHOLDS.RAPID_TX_COUNT) {
       factors.push({
         name: 'VELOCITY',
-        weight: RISK_WEIGHTS.VELOCITY,
+        weight: toFiniteNumber(RISK_WEIGHTS.VELOCITY, 0),
         detail: `${count} transactions in 24h window (limit ${THRESHOLDS.RAPID_TX_COUNT})`,
       });
     }
     if (totalAmount > THRESHOLDS.VELOCITY_LIMIT) {
       factors.push({
         name: 'VELOCITY_AMOUNT',
-        weight: RISK_WEIGHTS.VELOCITY,
+        weight: toFiniteNumber(RISK_WEIGHTS.VELOCITY, 0),
         detail: `24h total amount ${totalAmount} exceeds limit ${THRESHOLDS.VELOCITY_LIMIT}`,
       });
     }
@@ -127,8 +199,9 @@ class RiskScorer {
 
   async _evaluateGeography(tx, senderRecord) {
     const factors = [];
-    const senderCountry = (senderRecord?.nationality || senderRecord?.country || '').toUpperCase();
-    const counterpartyCountry = (tx.counterpartyCountry || tx.recipientCountry || tx.country || '').toUpperCase();
+    const safeTx = tx && typeof tx === 'object' ? tx : {};
+    const senderCountry = String(senderRecord?.nationality || senderRecord?.country || SIGNAL_DEFAULTS.senderCountry).toUpperCase();
+    const counterpartyCountry = String(safeTx.counterpartyCountry || safeTx.recipientCountry || safeTx.country || SIGNAL_DEFAULTS.counterpartyCountry).toUpperCase();
 
     if (senderCountry && HIGH_RISK_JURISDICTIONS.has(senderCountry)) {
       factors.push({
@@ -156,6 +229,7 @@ class RiskScorer {
 
   async _evaluateCounterpartyGraph(tx) {
     const factors = [];
+    const safeTx = tx && typeof tx === 'object' ? tx : {};
     const txStore = await loadOptional('../models/transactionStore.js');
     const blocklist = await loadOptional('./blocklist.js');
 
@@ -183,7 +257,7 @@ class RiskScorer {
       return [...neighbors];
     };
 
-    const start = tx.recipientId || tx.counterpartyAddress || tx.senderId;
+    const start = safeTx.recipientId || safeTx.counterpartyAddress || safeTx.senderId;
     if (!start) return factors;
 
     // BFS up to GRAPH_MAX_HOPS
@@ -227,18 +301,37 @@ class RiskScorer {
   }
 
   async scoreUser(userId) {
-    const record = await kycCollector.getKYCRecord(userId);
-    if (!record) return { score: 50, level: 'MEDIUM', reason: 'No KYC on file' };
+    const factors = [];
+    let record = null;
+    try {
+      record = userId ? await kycCollector.getKYCRecord(userId) : null;
+    } catch {
+      record = null;
+    }
+    if (!record) {
+      return { score: 50, level: 'MEDIUM', reason: 'No KYC on file', factors: [{ name: 'MISSING_KYC', weight: 50, contribution: 50, detail: 'No KYC record on file; default medium risk' }] };
+    }
 
     let score = 0;
 
-    if (record.status !== 'APPROVED') score += 30;
+    if (record.status !== 'APPROVED') {
+      score += 30;
+      factors.push({ name: 'UNVERIFIED_USER', weight: 30, contribution: 30, detail: 'KYC not approved' });
+    }
 
-    const sanctioned = await sanctionsChecker.check(record.fullName, record.nationality);
-    if (sanctioned.hit) score += 50;
+    try {
+      const sanctioned = await sanctionsChecker.check(record.fullName, record.nationality);
+      if (sanctioned && sanctioned.hit) {
+        score += 50;
+        factors.push({ name: 'SANCTIONS_HIT', weight: 50, contribution: 50, detail: 'User matched sanctions list' });
+      }
+    } catch {
+      // missing sanctions signal degrades to neutral default
+    }
+    score = clampScore(score);
     const level = RISK_LEVELS.find(l => score <= l.max)?.label || 'CRITICAL';
 
-    return { score, level };
+    return { score, level, factors };
   }
 }
 
