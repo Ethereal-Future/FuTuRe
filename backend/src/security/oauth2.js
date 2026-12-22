@@ -216,9 +216,47 @@ class OAuth2Provider {
   }
 
   /**
+   * Generate a cryptographically random OAuth state value.
+   */
+  generateOAuthState() {
+    return crypto.randomBytes(32).toString('hex');
+  }
+
+  /**
+   * Cookie options for binding OAuth state to the initiating browser session.
+   * Short expiry limits replay/login-CSRF window.
+   */
+  getOAuthStateCookieOptions() {
+    return {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: 'lax',
+      maxAge: 10 * 60 * 1000, // 10 minutes
+      path: '/api/auth/oauth',
+    };
+  }
+
+  /**
+   * Validate OAuth callback state against the session-bound cookie value.
+   * Uses constant-time comparison and rejects missing/mismatched values.
+   */
+  verifyOAuthState(providedState, storedState) {
+    if (typeof providedState !== 'string' || typeof storedState !== 'string') {
+      return false;
+    }
+    if (!providedState || !storedState) {
+      return false;
+    }
+    return timingSafeStringEqual(providedState, storedState);
+  }
+
+  /**
    * Generate OAuth2 authorization URL for Google
    */
   getGoogleAuthURL(clientId, redirectUri, state) {
+    if (typeof state !== 'string' || !state) {
+      throw new Error('OAuth state is required');
+    }
     const params = new URLSearchParams({
       client_id: clientId,
       redirect_uri: redirectUri,
