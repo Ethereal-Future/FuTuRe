@@ -18,25 +18,37 @@ function timingSafeStringEqual(a, b) {
   return crypto.timingSafeEqual(aDigest, bDigest);
 }
 
-const PKCE_METHODS = new Set(['plain', 'S256']);
+const PKCE_VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
+const PKCE_METHODS = new Set(['S256']);
+
+function validatePkceVerifier(codeVerifier) {
+  if (typeof codeVerifier !== 'string' || !PKCE_VERIFIER_RE.test(codeVerifier)) {
+    throw new Error('Invalid PKCE code verifier');
+  }
+  return codeVerifier;
+}
 
 function validatePkce(codeChallenge, codeChallengeMethod) {
   if (codeChallenge == null && codeChallengeMethod == null) return;
-  if (typeof codeChallenge !== 'string' || !/^[A-Za-z0-9._~-]{43,128}$/.test(codeChallenge)) {
+  if (typeof codeChallenge !== 'string' || !PKCE_VERIFIER_RE.test(codeChallenge)) {
     throw new Error('Invalid PKCE code challenge');
   }
-  const method = codeChallengeMethod || 'plain';
-  if (!PKCE_METHODS.has(method)) throw new Error('Unsupported PKCE code challenge method');
+  const method = codeChallengeMethod || 'S256';
+  if (!PKCE_METHODS.has(method)) {
+    throw new Error('Unsupported PKCE code challenge method');
+  }
 }
 
 function verifyPkce(codeVerifier, codeChallenge, codeChallengeMethod) {
   if (!codeChallenge) return true;
-  if (typeof codeVerifier !== 'string' || !/^[A-Za-z0-9._~-]{43,128}$/.test(codeVerifier)) return false;
-  if (codeChallengeMethod === 'S256') {
-    const digest = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
-    return timingSafeStringEqual(digest, codeChallenge);
+  // Enforce RFC 7636 verifier length/character rules before exchange.
+  validatePkceVerifier(codeVerifier);
+  const method = codeChallengeMethod || 'S256';
+  if (method !== 'S256') {
+    throw new Error('Unsupported PKCE code challenge method');
   }
-  return timingSafeStringEqual(codeVerifier, codeChallenge);
+  const digest = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  return timingSafeStringEqual(digest, codeChallenge);
 }
 
 class OAuth2Provider {
@@ -65,14 +77,15 @@ class OAuth2Provider {
     const code = crypto.randomBytes(32).toString('hex');
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
 
+    // Store only the S256 challenge server-side; plain is refused.
     await prisma.oAuth2AuthorizationCode.create({
       data: {
         code,
         clientId,
         userId,
         scope,
-        codeChallenge,
-        codeChallengeMethod: codeChallenge ? (codeChallengeMethod || 'plain') : null,
+        codeChallenge: codeChallenge || null,
+        codeChallengeMethod: codeChallenge ? 'S256' : null,
         expiresAt
       }
     });
