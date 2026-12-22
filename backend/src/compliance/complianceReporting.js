@@ -37,6 +37,46 @@ function retainUntilDate() {
   return d;
 }
 
+function isRefundedOrReversed(tx = {}) {
+  const status = String(tx.status || tx.state || '').toUpperCase();
+  const type = String(tx.type || tx.transactionType || '').toUpperCase();
+  return (
+    status === 'REFUNDED' ||
+    status === 'REVERSED' ||
+    status === 'REFUND' ||
+    status === 'REVERSAL' ||
+    type === 'REFUND' ||
+    type === 'REVERSAL' ||
+    tx.refunded === true ||
+    tx.reversed === true
+  );
+}
+
+function summarizeVolume(transactions = []) {
+  let grossVolume = 0;
+  let refundVolume = 0;
+  let grossCount = 0;
+  let refundCount = 0;
+  for (const tx of transactions) {
+    const amount = Math.abs(parseFloat(tx.amount || 0));
+    if (isRefundedOrReversed(tx)) {
+      refundVolume += amount;
+      refundCount += 1;
+    } else {
+      grossVolume += amount;
+      grossCount += 1;
+    }
+  }
+  return {
+    grossVolume,
+    grossCount,
+    refundVolume,
+    refundCount,
+    netVolume: grossVolume - refundVolume,
+    exclusionRule: 'Refunded and reversed transactions are excluded from gross volume and reported separately as netting lines.',
+  };
+}
+
 class ComplianceReportingSystem {
   async generateReport(type = 'AML_SUMMARY', options = {}) {
     const from = options.from || new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -45,6 +85,9 @@ class ComplianceReportingSystem {
     const auditTrail = await complianceAudit.getTrail({ from, to });
     const amlAlerts = auditTrail.filter((e) => e.eventType === 'AML_ALERT');
     const kycEvents = auditTrail.filter((e) => e.eventType.startsWith('KYC_'));
+
+    const reportTransactions = options.transactions ?? [];
+    const volume = summarizeVolume(reportTransactions);
 
     const payload = {
       type,
@@ -57,9 +100,22 @@ class ComplianceReportingSystem {
         highRiskAlerts: amlAlerts.filter((a) =>
           a.details?.alerts?.some((al) => al.severity === 'HIGH')
         ).length,
+        grossVolume: volume.grossVolume,
+        grossCount: volume.grossCount,
+        netVolume: volume.netVolume,
+      },
+      netting: {
+        refunds: {
+          count: volume.refundCount,
+          total: volume.refundVolume,
+        },
+        exclusionRule: volume.exclusionRule,
       },
       amlAlerts,
       kycEvents,
+      footer: {
+        exclusionRule: volume.exclusionRule,
+      },
     };
 
     const record = await prisma.complianceReport.create({
@@ -194,14 +250,23 @@ class ComplianceReportingSystem {
         .map((e) => ({
           transactionId: e.details?.transactionId ?? 'UNKNOWN',
           amount: e.details?.amount ?? 0,
+          status: e.details?.status ?? e.details?.transactionStatus ?? null,
+          type: e.details?.type ?? e.details?.transactionType ?? null,
+          refunded: e.details?.refunded ?? false,
+          reversed: e.details?.reversed ?? false,
           date: e.timestamp,
           userId: e.userId,
         }));
 
+    // Exclude refunded/reversed transactions from gross volume (issue #1860).
+    const grossTransactions = transactions.filter((tx) => !isRefundedOrReversed(tx));
+    const refundTransactions = transactions.filter((tx) => isRefundedOrReversed(tx));
+    const volume = summarizeVolume(transactions);
+
     // Group transactions by beneficial owner so that multiple accounts
     // belonging to the same verified identity are aggregated together.
     const groups = new Map();
-    for (const tx of transactions) {
+    for (const tx of grossTransactions) {
       const accountId = tx.userId ?? tx.senderId ?? null;
       const relatedIds = accountId ? await getRelatedAccountIds(accountId) : [];
       const identityKey = relatedIds.length
@@ -247,7 +312,26 @@ class ComplianceReportingSystem {
         transactionCount: g.transactions.length,
       })),
       totalTransactions: reportedTransactions.length,
+      // Gross volume excludes refunds/reversals.
       totalAmount: qualifying.reduce((sum, g) => sum + g.totalAmount, 0),
+      netting: {
+        refunds: {
+          count: refundTransactions.length,
+          total: volume.refundVolume,
+          transactions: refundTransactions,
+        },
+        exclusionRule: volume.exclusionRule,
+      },
+      summary: {
+        grossVolume: volume.grossVolume,
+        grossCount: volume.grossCount,
+        refundVolume: volume.refundVolume,
+        refundCount: volume.refundCount,
+        netVolume: volume.netVolume,
+      },
+      footer: {
+        exclusionRule: volume.exclusionRule,
+      },
       _notice: 'MANUAL_FILING_REQUIRED — not yet submitted to FinCEN BSA E-Filing.',
     };
 
