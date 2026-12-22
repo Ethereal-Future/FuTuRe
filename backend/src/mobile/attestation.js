@@ -22,6 +22,7 @@
  *   PLAY_INTEGRITY_VERIFICATION_KEY    base64 DER (SPKI) EC public key from Play Console
  *   ANDROID_APP_CERT_SHA256            optional comma-separated allowed signing-cert digests
  *   PLAY_INTEGRITY_MAX_AGE_MS          max token age (default 5 minutes)
+ *   ATTESTATION_MAX_AGE_MS             max attestation age (default 5 minutes)
  *   APPLE_APP_ID                       "<TEAM_ID>.<bundle id>"
  *   APPLE_APP_ATTEST_ROOT_CA           PEM of the Apple App Attestation Root CA
  *   APPLE_APP_ATTEST_ALLOW_DEVELOPMENT "true" to accept the development environment
@@ -30,11 +31,12 @@
  * attestation rather than skipping the check.
  */
 import crypto from 'crypto';
-import { redisSet, redisGetDelete } from './redisStore.js';
+import { redisSet, redisGetDelete, redisGet } from './redisStore.js';
 import { parseAuthenticatorData } from './authenticatorData.js';
 
 export const NONCE_TTL_SECONDS = 300;
 const DEFAULT_PLAY_INTEGRITY_MAX_AGE_MS = 5 * 60 * 1000;
+const DEFAULT_ATTESTATION_MAX_AGE_MS = 5 * 60 * 1000;
 const CLOCK_SKEW_MS = 60 * 1000;
 
 export const ACCEPTED_DEVICE_VERDICTS = ['MEETS_STRONG_INTEGRITY', 'MEETS_DEVICE_INTEGRITY'];
@@ -67,6 +69,8 @@ function loadConfig(overrides = {}) {
       .filter(Boolean),
     playIntegrityMaxAgeMs:
       Number(env.PLAY_INTEGRITY_MAX_AGE_MS) || DEFAULT_PLAY_INTEGRITY_MAX_AGE_MS,
+    attestationMaxAgeMs:
+      Number(env.ATTESTATION_MAX_AGE_MS) || DEFAULT_ATTESTATION_MAX_AGE_MS,
     appleAppId: env.APPLE_APP_ID,
     appleRootCa: env.APPLE_APP_ATTEST_ROOT_CA,
     appleAllowDevelopment: env.APPLE_APP_ATTEST_ALLOW_DEVELOPMENT === 'true',
@@ -133,6 +137,49 @@ export async function takeAttestationNonce(deviceId) {
     );
   }
   return entry.nonce;
+}
+
+// ── Replay protection (used nonces) ─────────────────────────────────────────
+
+function usedNonceKey(nonce) {
+  return `mobile:attest:used:${sha256(String(nonce)).toString('hex')}`;
+}
+
+/**
+ * Record a nonce as used for the freshness window. Rejects replays.
+ * @param {string} nonce
+ * @param {number} maxAgeMs
+ */
+export async function consumeNonce(nonce, maxAgeMs = DEFAULT_ATTESTATION_MAX_AGE_MS) {
+  if (!nonce) {
+    throw new AttestationError('Attestation nonce is required', 'ATTESTATION_INVALID', 400);
+  }
+  const key = usedNonceKey(nonce);
+  const existing = await redisGet(key);
+  if (existing) {
+    throw new AttestationError('Attestation nonce has already been used', 'ATTESTATION_REPLAY');
+  }
+  const ttlSeconds = Math.max(1, Math.ceil(Number(maxAgeMs) / 1000));
+  await redisSet(key, { usedAt: Date.now() }, ttlSeconds);
+}
+
+// ── Freshness and binding ───────────────────────────────────────────────────
+
+function assertFresh(timestampMs, now, maxAgeMs, label) {
+  const ts = Number(timestampMs);
+  if (!Number.isFinite(ts)) {
+    throw new AttestationError(`${label} timestamp is missing`, 'ATTESTATION_INVALID', 400);
+  }
+  if (now - ts > maxAgeMs || ts - now > CLOCK_SKEW_MS) {
+    throw new AttestationError(`${label} is stale`, 'ATTESTATION_STALE');
+  }
+}
+
+function assertBinding(actual, expected, label) {
+  if (!expected) return;
+  if (!actual || String(actual) !== String(expected)) {
+    throw new AttestationError(`${label} mismatch`, 'ATTESTATION_MISMATCH');
+  }
 }
 
 // ── Google Play Integrity ───────────────────────────────────────────────────
@@ -267,14 +314,15 @@ const stripPadding = (s) => String(s ?? '').replace(/=+$/, '');
  * Decrypt, verify and evaluate a Play Integrity token.
  *
  * @param {string} token - The integrity token returned to the app by the Play Integrity API.
- * @param {{ expectedNonce: string, now?: number, config?: object }} options
+ * @param {{ expectedNonce: string, expectedDeviceId?: string, expectedSessionId?: string,
+ *           now?: number, config?: object }} options
  * @returns {{ platform: 'android', verdict: string, deviceVerdicts: string[],
  *             appLicensingVerdict?: string }}
  * @throws {AttestationError} code DEVICE_INTEGRITY_FAILED when the device itself fails integrity.
  */
 export function verifyPlayIntegrityToken(
   token,
-  { expectedNonce, now = Date.now(), config: overrides } = {},
+  { expectedNonce, expectedDeviceId, expectedSessionId, now = Date.now(), config: overrides } = {},
 ) {
   const config = loadConfig(overrides);
   const packageName = requireConfig(config.androidPackageName, 'ANDROID_PACKAGE_NAME');
@@ -310,6 +358,9 @@ export function verifyPlayIntegrityToken(
   ) {
     throw new AttestationError('Play Integrity token is stale', 'ATTESTATION_STALE');
   }
+  assertFresh(issuedAt, now, config.attestationMaxAgeMs, 'Play Integrity token');
+  assertBinding(request.deviceId, expectedDeviceId, 'Play Integrity deviceId');
+  assertBinding(request.sessionId, expectedSessionId, 'Play Integrity sessionId');
 
   const app = payload.appIntegrity ?? {};
   if (app.appRecognitionVerdict !== 'PLAY_RECOGNIZED' || app.packageName !== packageName) {
@@ -598,15 +649,20 @@ function uncompressedPoint(publicKey) {
 /**
  * Verify a one-time Apple App Attest attestation and return the key to store.
  *
- * @param {{ keyId: string, attestationObject: string|Buffer, challenge: string }} input
+ * @param {{ keyId: string, attestationObject: string|Buffer, challenge: string,
+ *           timestamp?: number, deviceId?: string, sessionId?: string }} input
  *   keyId: base64 key identifier from DCAppAttestService.generateKey;
  *   attestationObject: base64 CBOR from attestKey(_:clientDataHash:);
  *   challenge: the server-issued nonce the app hashed into clientDataHash.
- * @param {{ now?: number, config?: object, verifyCertificateChain?: Function }} [options]
+ * @param {{ now?: number, config?: object, verifyCertificateChain?: Function,
+ *           expectedDeviceId?: string, expectedSessionId?: string }} [options]
  * @returns {{ platform: 'ios', keyId: string, publicKeyPem: string, counter: number,
  *             environment: 'production'|'development', receipt: Buffer|null }}
  */
-export function verifyAppAttestation({ keyId, attestationObject, challenge } = {}, options = {}) {
+export function verifyAppAttestation(
+  { keyId, attestationObject, challenge, timestamp, deviceId, sessionId } = {},
+  options = {},
+) {
   const config = loadConfig(options.config);
   const appId = requireConfig(config.appleAppId, 'APPLE_APP_ID');
   const verifyChain = options.verifyCertificateChain ?? verifyAppleCertificateChain;
@@ -615,6 +671,9 @@ export function verifyAppAttestation({ keyId, attestationObject, challenge } = {
   if (!challenge) {
     throw new AttestationError('Attestation challenge is required', 'ATTESTATION_INVALID', 400);
   }
+  assertFresh(timestamp, now, config.attestationMaxAgeMs, 'App Attest attestation');
+  assertBinding(deviceId, options.expectedDeviceId, 'App Attest deviceId');
+  assertBinding(sessionId, options.expectedSessionId, 'App Attest sessionId');
   const keyIdBytes = toBytes(keyId, 'keyId');
   const attestation = decodeCborOrThrow(
     toBytes(attestationObject, 'attestationObject'),
@@ -707,19 +766,31 @@ export function verifyAppAttestation({ keyId, attestationObject, challenge } = {
  * Verify a per-request App Attest assertion.
  *
  * @param {{ assertion: string|Buffer, clientData: string|Buffer, expectedChallenge: string,
- *           publicKeyPem: string, previousCounter: number }} input
+ *           publicKeyPem: string, previousCounter: number, timestamp?: number,
+ *           deviceId?: string, sessionId?: string }} input
  *   assertion: base64 CBOR { signature, authenticatorData } from generateAssertion;
  *   clientData: base64 of the exact bytes the app hashed — a JSON object whose
  *   `challenge` field is the server-issued nonce.
- * @param {{ config?: object }} [options]
+ * @param {{ config?: object, now?: number, expectedDeviceId?: string,
+ *           expectedSessionId?: string }} [options]
  * @returns {{ counter: number }}
  */
 export function verifyAppAssertion(
-  { assertion, clientData, expectedChallenge, publicKeyPem, previousCounter = 0 } = {},
+  {
+    assertion,
+    clientData,
+    expectedChallenge,
+    publicKeyPem,
+    previousCounter = 0,
+    timestamp,
+    deviceId,
+    sessionId,
+  } = {},
   options = {},
 ) {
   const config = loadConfig(options.config);
   const appId = requireConfig(config.appleAppId, 'APPLE_APP_ID');
+  const now = options.now ?? Date.now();
   if (!publicKeyPem) {
     throw new AttestationError('Device has no attested App Attest key', 'ATTESTATION_REQUIRED');
   }
@@ -741,6 +812,22 @@ export function verifyAppAssertion(
       'ATTESTATION_NONCE_MISMATCH',
     );
   }
+  assertFresh(
+    timestamp ?? parsedClientData?.timestamp,
+    now,
+    config.attestationMaxAgeMs,
+    'App Attest assertion',
+  );
+  assertBinding(
+    deviceId ?? parsedClientData?.deviceId,
+    options.expectedDeviceId,
+    'App Attest deviceId',
+  );
+  assertBinding(
+    sessionId ?? parsedClientData?.sessionId,
+    options.expectedSessionId,
+    'App Attest sessionId',
+  );
 
   const decoded = decodeCborOrThrow(toBytes(assertion, 'assertion'), 'assertion');
   if (!Buffer.isBuffer(decoded?.signature) || !Buffer.isBuffer(decoded?.authenticatorData)) {
@@ -798,16 +885,19 @@ export function verifyAppAssertion(
  *
  * @param {{ platform: 'android'|'ios', token?: string, keyId?: string,
  *           attestationObject?: string, assertion?: string, clientData?: string,
- *           publicKeyPem?: string, previousCounter?: number }} evidence
- * @param {{ deviceId: string, now?: number, config?: object }} context
+ *           publicKeyPem?: string, previousCounter?: number, timestamp?: number,
+ *           deviceId?: string, sessionId?: string }} evidence
+ * @param {{ deviceId: string, sessionId?: string, now?: number, config?: object }} context
  * @returns {Promise<{ platform: string, verdict?: string, counter?: number }>}
  */
 export async function requireHardwareAttestation(evidence = {}, context = {}) {
-  const { deviceId, now = Date.now(), config } = context;
+  const { deviceId, sessionId, now = Date.now(), config } = context;
   if (!deviceId) {
     throw new AttestationError('deviceId is required', 'ATTESTATION_INVALID', 400);
   }
+  const resolvedConfig = loadConfig(config);
   const nonce = await takeAttestationNonce(deviceId);
+  await consumeNonce(nonce, resolvedConfig.attestationMaxAgeMs);
 
   if (evidence.platform === 'android') {
     if (!evidence.token) {
@@ -817,7 +907,13 @@ export async function requireHardwareAttestation(evidence = {}, context = {}) {
         401,
       );
     }
-    const result = verifyPlayIntegrityToken(evidence.token, { expectedNonce: nonce, now, config });
+    const result = verifyPlayIntegrityToken(evidence.token, {
+      expectedNonce: nonce,
+      expectedDeviceId: deviceId,
+      expectedSessionId: sessionId,
+      now,
+      config,
+    });
     return { platform: 'android', verdict: result.verdict };
   }
 
@@ -828,8 +924,11 @@ export async function requireHardwareAttestation(evidence = {}, context = {}) {
           keyId: evidence.keyId,
           attestationObject: evidence.attestationObject,
           challenge: nonce,
+          timestamp: evidence.timestamp ?? now,
+          deviceId: evidence.deviceId ?? deviceId,
+          sessionId: evidence.sessionId ?? sessionId,
         },
-        { now, config },
+        { now, config, expectedDeviceId: deviceId, expectedSessionId: sessionId },
       );
       return { platform: 'ios', counter: registered.counter };
     }
@@ -847,8 +946,11 @@ export async function requireHardwareAttestation(evidence = {}, context = {}) {
         expectedChallenge: nonce,
         publicKeyPem: evidence.publicKeyPem,
         previousCounter: evidence.previousCounter,
+        timestamp: evidence.timestamp,
+        deviceId: evidence.deviceId,
+        sessionId: evidence.sessionId,
       },
-      { config },
+      { config, now, expectedDeviceId: deviceId, expectedSessionId: sessionId },
     );
     return { platform: 'ios', counter: result.counter };
   }

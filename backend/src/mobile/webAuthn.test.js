@@ -442,6 +442,20 @@ describe('WebAuthn service', () => {
       await expect(authenticate({ signCount: 5 })).rejects.toMatchObject({ code: 'CounterReplay' });
     });
 
+    it('rejects a counter regression and revokes the credential (#1869)', async () => {
+      mockCredentials.get(CRED_ID).counter = 5n;
+      await expect(authenticate({ signCount: 2 })).rejects.toMatchObject({ code: 'CounterRegression' });
+      expect(mockCredentials.get(CRED_ID).revokedAt).toBeInstanceOf(Date);
+    });
+
+    it('allows authenticators that always report a zero counter (#1869)', async () => {
+      mockCredentials.get(CRED_ID).counter = 0n;
+      const result = await authenticate({ signCount: 0 });
+      expect(result.token).toBeDefined();
+      expect(mockCredentials.get(CRED_ID).counter).toBe(0n);
+      expect(mockCredentials.get(CRED_ID).revokedAt ?? null).toBeNull();
+    });
+
     it('issues a device-bound session token when a deviceId is supplied', async () => {
       const result = await authenticate({}, { deviceId: 'device-123', device: { osVersion: '17.4' } });
       const payload = jwt.decode(result.token);
@@ -449,5 +463,29 @@ describe('WebAuthn service', () => {
       expect(payload.sid).toBe(result.sessionId);
       expect(mockSessions.get(result.sessionId)).toMatchObject({ userId, deviceId: 'device-123', osVersion: '17.4' });
     });
+  });
+});
+
+// ── #1866: offline queue overflow ─────────────────────────────────────────────
+
+describe('OfflineQueue overflow (#1866)', () => {
+  it('rejects enqueue beyond capacity with a typed queue_full error', async () => {
+    const { OfflineQueue, MAX_OFFLINE_QUEUE_ITEMS } = await import('./offlineQueue.js');
+    const queue = new OfflineQueue();
+    for (let i = 0; i < MAX_OFFLINE_QUEUE_ITEMS; i++) {
+      queue.enqueue({ id: `tx-${i}`, amount: 1 });
+    }
+    expect(() => queue.enqueue({ id: 'tx-overflow', amount: 1 })).toThrow(
+      expect.objectContaining({ code: 'queue_full' }),
+    );
+    expect(queue.size).toBe(MAX_OFFLINE_QUEUE_ITEMS);
+  });
+
+  it('exposes queue depth and capacity', async () => {
+    const { OfflineQueue, MAX_OFFLINE_QUEUE_ITEMS } = await import('./offlineQueue.js');
+    const queue = new OfflineQueue();
+    queue.enqueue({ id: 'tx-1', amount: 1 });
+    expect(queue.depth).toBe(1);
+    expect(queue.capacity).toBe(MAX_OFFLINE_QUEUE_ITEMS);
   });
 });
