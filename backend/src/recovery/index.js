@@ -4,7 +4,8 @@ export {
 export { addContact, confirmContact, removeContact, getContacts, getConfirmedContactCount } from './contactManager.js';
 export {
   initiateRecovery, recordAttempt, addApproval, completeRecovery,
-  cancelRecovery, getActiveRequest, getRequest, getUserRequests, RecoveryAuthError,
+  cancelRecovery, getActiveRequest, getRequest, getUserRequests,
+  RecoveryAuthError, RecoveryExpiredError,
 } from './recoveryWorkflow.js';
 export {
   setupRecoveryPhrase, verifyRecoveryPhrase, markPhraseUsed,
