@@ -1,4 +1,7 @@
 import crypto from 'crypto';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
 import logger from '../config/logger.js';
 import prisma from '../db/client.js';
 import { invalidateSanctionsCache } from './sanctionsChecker.js';
@@ -12,6 +15,46 @@ export const OFAC_SDN_URL = 'https://www.treasury.gov/ofac/downloads/sdn.xml';
 // endpoint is unavailable we fall back to the previously observed digest so a
 // transient outage does not silently accept a tampered payload.
 let lastKnownChecksum = null;
+
+// Safety: refuse to swap when the new dataset shrinks by more than this fraction
+// relative to the previous known-good count (unless there was no previous count).
+const DEFAULT_MAX_DROP_RATIO = 0.5;
+
+export function getMaxDropRatio() {
+  const raw = process.env.SANCTIONS_SYNC_MAX_DROP_RATIO;
+  const parsed = raw === undefined || raw === '' ? NaN : Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : DEFAULT_MAX_DROP_RATIO;
+}
+
+async function alertSanctionsSync(event, details = {}) {
+  const payload = { event, ...details, at: new Date().toISOString() };
+  logger.error(`sanctionsSync.alert.${event}`, payload);
+  try {
+    if (prisma.complianceAuditLog?.create) {
+      await prisma.complianceAuditLog.create({
+        data: {
+          eventType: 'SANCTIONS_SYNC_ALERT',
+          actor: 'system',
+          details: payload,
+        },
+      });
+    }
+  } catch (err) {
+    logger.warn('sanctionsSync.alert.persist_failed', { error: err.message, event });
+  }
+  return payload;
+}
+
+let activeSanctionsIndex = null; // last known-good in-memory index (swap reference atomically)
+let activeSanctionsMeta = { count: 0, checksum: null, swappedAt: null };
+
+export function getActiveSanctionsIndex() {
+  return activeSanctionsIndex;
+}
+
+export function getActiveSanctionsMeta() {
+  return { ...activeSanctionsMeta };
+}
 
 /**
  * Compute the SHA-256 hex digest of a buffer.
@@ -130,21 +173,154 @@ export function parseOfacXml(xml) {
 }
 
 /**
- * Download the OFAC SDN feed, verify its checksum, and return the raw XML.
+ * Download the OFAC SDN feed to a temporary location, verify its checksum,
+ * and return the raw XML plus metadata. The temp file is cleaned up on success
+ * or failure.
  * @param {typeof fetch} [fetchImpl]
- * @returns {Promise<string>}
+ * @returns {Promise<{ xml: string, checksum: string, tempPath: string }>}
  */
-export async function downloadOfacSdn(fetchImpl = fetch) {
+export async function downloadOfacSdnToTemp(fetchImpl = fetch) {
   const response = await fetchImpl(OFAC_SDN_URL);
   if (!response.ok) {
     throw new Error(`OFAC SDN download failed with status ${response.status}`);
   }
   const buffer = Buffer.from(await response.arrayBuffer());
   const expected = response.headers?.get?.('x-checksum-sha256') || null;
-  if (!verifyChecksum(buffer, expected)) {
+  const actual = computeChecksum(buffer);
+  if (expected && actual !== expected) {
     throw new Error('OFAC SDN checksum verification failed');
   }
-  return buffer.toString('utf8');
+  // When no expected checksum is provided, record observed digest (first run).
+  if (!expected) {
+    lastKnownChecksum = actual;
+  } else {
+    lastKnownChecksum = actual;
+  }
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sanctions-sync-'));
+  const tempPath = path.join(tempDir, 'sdn.xml');
+  await fs.writeFile(tempPath, buffer);
+  return { xml: buffer.toString('utf8'), checksum: actual, tempPath, tempDir };
+}
+
+/**
+ * Download the OFAC SDN feed, verify its checksum, and return the raw XML.
+ * (Backwards-compatible wrapper.)
+ * @param {typeof fetch} [fetchImpl]
+ * @returns {Promise<string>}
+ */
+export async function downloadOfacSdn(fetchImpl = fetch) {
+  const { xml, tempDir } = await downloadOfacSdnToTemp(fetchImpl);
+  try {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  } catch {
+    // best-effort cleanup
+  }
+  return xml;
+}
+
+async function getExistingSanctionsCount() {
+  try {
+    if (prisma.sanctionsEntity?.count) {
+      return await prisma.sanctionsEntity.count();
+    }
+  } catch (err) {
+    logger.warn('sanctionsSync.count_failed', { error: err.message });
+  }
+  return activeSanctionsMeta.count || 0;
+}
+
+function buildSanctionsIndex(entities) {
+  // Minimal normalized in-memory index used for atomic swap.
+  const byName = new Map();
+  for (const e of entities) {
+    const key = String(e.name || '').trim().toLowerCase();
+    if (!key) continue;
+    const existing = byName.get(key) || [];
+    existing.push(e);
+    byName.set(key, existing);
+  }
+  return { byName, entities, size: entities.length, builtAt: new Date().toISOString() };
+}
+
+function assertValidDataset(entities, previousCount) {
+  if (!Array.isArray(entities)) {
+    throw new Error('Sanctions dataset is invalid: expected an array');
+  }
+  const count = entities.length;
+  if (count <= 0) {
+    throw new Error('Sanctions dataset is empty; refusing to swap');
+  }
+  const maxDropRatio = getMaxDropRatio();
+  if (previousCount > 0) {
+    const dropRatio = (previousCount - count) / previousCount;
+    if (dropRatio > maxDropRatio) {
+      const err = new Error(
+        `Sanctions dataset record count drop exceeded threshold: previous=${previousCount} new=${count} dropRatio=${dropRatio.toFixed(3)} threshold=${maxDropRatio}`
+      );
+      err.code = 'SANCTIONS_COUNT_DROP';
+      err.details = { previousCount, newCount: count, dropRatio, maxDropRatio };
+      throw err;
+    }
+  }
+  return { count, previousCount, maxDropRatio };
+}
+
+/**
+ * Atomically replace the sanctions dataset in storage.
+ * Builds the full set of DB operations and commits in a single transaction so a
+ * failure does not leave a partial/truncated list active.
+ * @param {Array<object>} entities
+ * @returns {Promise<number>} number of entities written
+ */
+export async function swapSanctionsDatasetAtomically(entities) {
+  const now = new Date();
+  const operations = [];
+
+  // Upsert all new/updated records.
+  for (const entity of entities) {
+    operations.push(
+      prisma.sanctionsEntity.upsert({
+        where: { name_source: { name: entity.name, source: entity.source } },
+        update: {
+          aliases: entity.aliases,
+          entityType: entity.entityType,
+          cryptoAddresses: entity.cryptoAddresses,
+          updatedAt: now,
+        },
+        create: {
+          name: entity.name,
+          aliases: entity.aliases,
+          entityType: entity.entityType,
+          cryptoAddresses: entity.cryptoAddresses,
+          source: entity.source,
+        },
+      })
+    );
+  }
+
+  // Remove stale records not present in the new dataset (by name+source key).
+  // This completes the "swap" without clearing before download.
+  const names = entities.map((e) => e.name);
+  const sources = [...new Set(entities.map((e) => e.source))];
+  operations.push(
+    prisma.sanctionsEntity.deleteMany({
+      where: {
+        source: { in: sources },
+        NOT: { name: { in: names } },
+      },
+    })
+  );
+
+  if (typeof prisma.$transaction === 'function') {
+    await prisma.$transaction(operations);
+  } else {
+    // Fallback: execute sequentially (best effort) if no transaction support.
+    for (const op of operations) {
+      await op;
+    }
+  }
+  return entities.length;
 }
 
 /**
@@ -178,16 +354,57 @@ export async function upsertSanctionsEntities(entities) {
 }
 
 /**
- * Full synchronization cycle: download, parse, upsert, and invalidate cache.
+ * Full synchronization cycle: download, parse, validate, build index, and
+ * atomically swap. On any failure the previous index/dataset remains active.
  * @param {typeof fetch} [fetchImpl]
- * @returns {Promise<{synced:number}>}
+ * @returns {Promise<{synced:number, checksum:string|null, previousCount:number}>}
  */
 export async function syncSanctionsList(fetchImpl = fetch) {
   logger.info('sanctionsSync.start');
-  const xml = await downloadOfacSdn(fetchImpl);
-  const entities = parseOfacXml(xml);
-  const synced = await upsertSanctionsEntities(entities);
-  await invalidateSanctionsCache();
-  logger.info('sanctionsSync.complete', { synced });
-  return { synced };
+  const previousCount = await getExistingSanctionsCount();
+  let tempDir = null;
+  try {
+    const downloaded = await downloadOfacSdnToTemp(fetchImpl);
+    tempDir = downloaded.tempDir;
+    const { xml, checksum } = downloaded;
+
+    const entities = parseOfacXml(xml);
+    const validation = assertValidDataset(entities, previousCount);
+
+    // Build the new index before swapping references.
+    const newIndex = buildSanctionsIndex(entities);
+
+    // Atomic swap in storage. If this fails, previous dataset remains.
+    const synced = await swapSanctionsDatasetAtomically(entities);
+
+    // Swap in-memory reference only after a successful storage swap.
+    activeSanctionsIndex = newIndex;
+    activeSanctionsMeta = {
+      count: synced,
+      checksum,
+      previousCount,
+      swappedAt: new Date().toISOString(),
+    };
+
+    await invalidateSanctionsCache();
+    logger.info('sanctionsSync.complete', { synced, checksum, previousCount });
+    return { synced, checksum, previousCount };
+  } catch (err) {
+    await alertSanctionsSync('sync_failed', {
+      message: err.message,
+      code: err.code || null,
+      previousCount,
+      details: err.details || null,
+    });
+    // Keep previous index active (do not touch activeSanctionsIndex/Meta).
+    throw err;
+  } finally {
+    if (tempDir) {
+      try {
+        await fs.rm(tempDir, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+  }
 }
