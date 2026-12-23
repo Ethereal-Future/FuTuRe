@@ -14,6 +14,7 @@ import {
   mnemonicToEntropy,
   mnemonicToSeed,
   validateMnemonic,
+  validatePhraseFormat,
   generateRecoveryPhrase,
   slip10MasterKey,
   derivePath,
@@ -193,6 +194,41 @@ describe("SEP-0005 Stellar keypairs (m/44'/148'/x')", () => {
     expect(kp.publicKey()).toMatch(/^G[A-Z2-7]{55}$/);
     expect(kp.secret()).toMatch(/^S[A-Z2-7]{55}$/);
     expect(deriveStellarKeypair(phrase).publicKey()).toBe(kp.publicKey());
+  });
+});
+
+describe('Unicode normalization for recovery phrases (#1873)', () => {
+  const base = TREZOR_VECTORS[0].mnemonic;
+  // "abóut": NFC uses U+00F3, NFD uses "o" + U+0301.
+  const nfc = base.replace('about', 'ab\u00f3ut').normalize('NFC');
+  const nfd = base.replace('about', 'ab\u00f3ut').normalize('NFD');
+
+  it('verifies NFC and NFD forms of the same phrase identically', () => {
+    expect(nfc).not.toBe(nfd);
+    expect(validateMnemonic(nfc)).toBe(true);
+    expect(validateMnemonic(nfd)).toBe(true);
+    expect(validatePhraseFormat(nfd)).toBe(true);
+    expect(mnemonicToEntropy(nfd).toString('hex')).toBe(TREZOR_VECTORS[0].entropy);
+    expect(hashPhrase(nfc)).toBe(hashPhrase(nfd));
+  });
+
+  it('still accepts existing valid ASCII phrases', () => {
+    expect(validateMnemonic(base)).toBe(true);
+    expect(validatePhraseFormat(base)).toBe(true);
+  });
+
+  it('collapses surrounding and repeated whitespace', () => {
+    const spaced = '  ' + base.replace(/ /g, '   ').replace(/\n/g, '\t') + '  ';
+    expect(validateMnemonic(spaced)).toBe(true);
+    expect(mnemonicToEntropy(spaced).toString('hex')).toBe(TREZOR_VECTORS[0].entropy);
+    expect(hashPhrase(spaced)).toBe(hashPhrase(base));
+  });
+
+  it('rejects invalid words with a clear error', () => {
+    expect(() => mnemonicToEntropy(base.replace('about', 'aboot'))).toThrow(
+      /outside the BIP-39 wordlist/,
+    );
+    expect(validateMnemonic(base.replace('about', 'aboot'))).toBe(false);
   });
 });
 
