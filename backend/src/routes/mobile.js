@@ -297,12 +297,20 @@ router.delete('/sessions/:sessionId', requireMobileAuth, async (req, res) => {
   // Scoped to the caller's own sessions.
   const revoked = await mobileSessions.revoke(req.params.sessionId, req.mobile.userId);
   if (!revoked) return res.status(404).json({ error: 'Session not found' });
+  // Immediately invalidate any cached access tokens for this session (issue #1867).
+  if (typeof mobileSessions.invalidateTokens === 'function') {
+    await mobileSessions.invalidateTokens(req.params.sessionId);
+  }
   res.json({ revoked: true });
 });
 
 /** DELETE /api/mobile/sessions — global logout (web + mobile) */
 router.delete('/sessions', requireMobileAuth, async (req, res) => {
   const count = await mobileSessions.revokeAll(req.mobile.userId);
+  // Immediately invalidate cached access tokens for all of the user's sessions (issue #1867).
+  if (typeof mobileSessions.invalidateTokensForUser === 'function') {
+    await mobileSessions.invalidateTokensForUser(req.mobile.userId);
+  }
   res.json({ revoked: count });
 });
 
@@ -314,8 +322,15 @@ router.post('/queue', requireMobileAuth, offlineQueueLimiter, (req, res) => {
     const item = offlineQueue.enqueue(req.mobile.userId, req.body.transaction);
     res.json(item);
   } catch (e) {
-    if (e.code === 'OFFLINE_QUEUE_LIMIT_EXCEEDED') {
-      return res.status(429).json({ error: e.message, code: e.code });
+    // Queue overflow is surfaced to the caller instead of silently dropping
+    // the transaction (issue #1866).
+    if (e.code === 'queue_full' || e.code === 'OFFLINE_QUEUE_LIMIT_EXCEEDED') {
+      return res.status(429).json({
+        error: e.message,
+        code: 'queue_full',
+        depth: offlineQueue.getDepth(req.mobile.userId),
+        capacity: offlineQueue.getCapacity(),
+      });
     }
     if (e.code === 'OFFLINE_QUEUE_PAYLOAD_TOO_LARGE') {
       return res.status(413).json({ error: e.message, code: e.code });
@@ -326,7 +341,48 @@ router.post('/queue', requireMobileAuth, offlineQueueLimiter, (req, res) => {
 
 /** GET /api/mobile/queue */
 router.get('/queue', requireMobileAuth, (req, res) => {
-  res.json(offlineQueue.getQueue(req.mobile.userId));
+  const items = offlineQueue.getQueue(req.mobile.userId);
+  const depth = offlineQueue.getDepth(req.mobile.userId);
+  const capacity = offlineQueue.getCapacity();
+  res.json({
+    items,
+    depth,
+    capacity,
+    full: depth >= capacity,
+  });
+});
+
+/** GET /api/mobile/queue/stats — queue depth and capacity for the caller */
+router.get('/queue/stats', requireMobileAuth, (req, res) => {
+  const stats =
+    typeof offlineQueue.getStats === 'function'
+      ? offlineQueue.getStats(req.mobile.userId)
+      : { depth: offlineQueue.getDepth(req.mobile.userId), capacity: offlineQueue.getCapacity() };
+  res.json({ ...stats, capacity: stats.capacity ?? offlineQueue.getCapacity() });
+});
+
+/**
+ * POST /api/mobile/queue/evict-expired
+ * Evicts only expired entries, and only after explicit user confirmation
+ * (issue #1866). Body: { confirm: true }
+ */
+router.post('/queue/evict-expired', requireMobileAuth, offlineQueueLimiter, (req, res) => {
+  if (req.body?.confirm !== true) {
+    return res.status(400).json({
+      error: 'Explicit confirmation required to evict expired queue entries',
+      code: 'CONFIRMATION_REQUIRED',
+    });
+  }
+  try {
+    const evicted = offlineQueue.evictExpired(req.mobile.userId);
+    res.json({
+      evicted: typeof evicted === 'number' ? evicted : (evicted?.evicted ?? 0),
+      depth: offlineQueue.getDepth(req.mobile.userId),
+      capacity: offlineQueue.getCapacity(),
+    });
+  } catch (e) {
+    res.status(400).json({ error: e.message, code: e.code });
+  }
 });
 
 /** POST /api/mobile/queue/flush — process pending txs with sequence pre-flight */
