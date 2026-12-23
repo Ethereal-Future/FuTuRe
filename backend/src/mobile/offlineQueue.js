@@ -23,9 +23,11 @@ export function validatePayloadSize(transaction) {
   const bytes = Buffer.byteLength(JSON.stringify(transaction ?? null), 'utf8');
   if (bytes > MAX_PAYLOAD_BYTES) {
     const err = new Error(
-      `Offline transaction payload too large (max ${MAX_PAYLOAD_BYTES} bytes)`,
+      `Offline transaction payload too large (${bytes} bytes, max ${MAX_PAYLOAD_BYTES} bytes)`,
     );
     err.code = 'OFFLINE_QUEUE_PAYLOAD_TOO_LARGE';
+    err.actualBytes = bytes;
+    err.maxBytes = MAX_PAYLOAD_BYTES;
     throw err;
   }
   return bytes;

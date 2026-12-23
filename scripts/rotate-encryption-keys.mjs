@@ -32,7 +32,12 @@ import 'dotenv/config';
 import { parseArgs } from 'node:util';
 import pkg from '@prisma/client';
 const { PrismaClient } = pkg;
-import { getKeyRing, reencryptValue } from '../src/db/encryption.js';
+import {
+  getKeyRing,
+  reencryptValue,
+  parseCiphertext,
+  formatCiphertext,
+} from '../src/db/encryption.js';
 
 // ── CLI arg parsing ────────────────────────────────────────────────────────────
 
@@ -105,7 +110,7 @@ const prisma = new PrismaClient();
 async function main() {
   const keyRing = getKeyRing();
   const { currentKeyId } = keyRing;
-  const currentPrefix = `v${currentKeyId}:`;
+  const currentPrefix = formatCiphertext(currentKeyId, '').slice(0, -1);
   const targetKeyVersion = String(currentKeyId);
 
   console.log(`\nKey rotation — model: ${MODEL}, fields: ${FIELDS.join(', ')}`);
@@ -156,12 +161,29 @@ async function main() {
         processed++;
         const value = row[field];
         if (!value || typeof value !== 'string') continue;
-        if (value.startsWith(currentPrefix)) {
+
+        // Inspect the version tag without decrypting. Unknown versions are
+        // rejected explicitly by parseCiphertext so we never silently skip or
+        // corrupt a row encrypted with a key we do not know about.
+        let parsed;
+        try {
+          parsed = parseCiphertext(value);
+        } catch (err) {
+          console.error(`  ERROR row ${row.id} field ${field}: ${err.message}`);
+          errors++;
+          throw new Error(
+            `Batch aborted at row ${row.id} field ${field}: ${err.message}`
+          );
+        }
+
+        if (parsed.keyVersion === currentKeyId) {
           skipped++;
           continue; // already on the current key
         }
 
         try {
+          // Decrypts with the key identified by the tag (or the legacy key for
+          // untagged values) and re-encrypts with the current key version.
           const { ciphertext, keyVersion } = reencryptValue(value, keyRing);
           batchUpdates.push({
             id: row.id,
@@ -183,7 +205,7 @@ async function main() {
 
       const lastId = rows[rows.length - 1].id;
 
-      if (!DRY_RUN) {
+      if (!DRY_RUN && batchUpdates.length > 0) {
         // Apply all updates for this batch atomically, then advance the checkpoint.
         await prisma.$transaction(async (tx) => {
           for (const u of batchUpdates) {
@@ -194,6 +216,10 @@ async function main() {
           }
           await saveCheckpoint(tx, field, targetKeyVersion, lastId, 'in_progress');
         });
+      } else if (!DRY_RUN) {
+        // Nothing to write for this batch, but still advance the checkpoint so
+        // a resumed run does not re-scan already-current rows.
+        await saveCheckpoint(prisma, field, targetKeyVersion, lastId, 'in_progress');
       }
 
       cursor = lastId;
@@ -210,6 +236,12 @@ async function main() {
 
   console.log('\n\nDone.');
   if (DRY_RUN) console.log('(dry-run — no rows were written)');
+  if (errors === 0 && rotated > 0) {
+    console.log(
+      `All rows for ${MODEL}.${FIELDS.join(',')} are now tagged with key version ${currentKeyId}. ` +
+        'Older keys can be retired from DATABASE_ENCRYPTION_KEY_RING once verified.'
+    );
+  }
   if (errors > 0) {
     console.error(`\n${errors} error(s) encountered. Review output above.`);
     process.exit(1);
