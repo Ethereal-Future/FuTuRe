@@ -773,16 +773,10 @@ router.post('/mfa/verify', requireAuth, async (req, res) => {
 router.get('/oauth/google', (req, res) => {
   const clientId = getConfig().oauth.googleClientId;
   const redirectUri = `${getConfig().server.baseUrl}/api/auth/oauth/google/callback`;
-  const state = randomBytes(16).toString('hex');
+  const state = oauth2Provider.generateOAuthState();
 
-  // Store state in session/cookie for verification
-  // Lax (not Strict) so the cookie survives the top-level redirect back from the OAuth provider.
-  res.cookie('oauth_state', state, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    maxAge: 10 * 60 * 1000,
-  });
+  // Store state in session cookie for verification (bound to initiating browser session).
+  res.cookie('oauth_state', state, oauth2Provider.getOAuthStateCookieOptions());
 
   const authUrl = oauth2Provider.getGoogleAuthURL(clientId, redirectUri, state);
   res.redirect(authUrl);
@@ -820,7 +814,10 @@ router.get('/oauth/google/callback', async (req, res) => {
   const { code, state } = req.query;
   const storedState = req.cookies.oauth_state;
 
-  if (!code || !state || state !== storedState) {
+  // Always clear state cookie after callback regardless of outcome to prevent reuse.
+  res.clearCookie('oauth_state', { ...oauth2Provider.getOAuthStateCookieOptions(), maxAge: undefined });
+
+  if (!code || !state || !oauth2Provider.verifyOAuthState(String(state), storedState)) {
     return sendError(
       res,
       400,

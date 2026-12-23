@@ -335,6 +335,15 @@ model Contact {
 }
 
 model MFASettings {
+  id            String    @id @default(uuid())
+  userId        String    @unique
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  secret        String?   // encrypted TOTP secret
+  enabled       Boolean   @default(false)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  lastUsed      DateTime?
+  lastTotpStep  Int?
   id        String    @id @default(uuid())
   userId    String
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)

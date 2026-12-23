@@ -123,13 +123,14 @@ class MFAManager {
 
   async verifyTOTP(userId, token, secret) {
     let secretToVerify = secret;
-    
+    let mfaSettings = null;
+
     // If secret is not provided, fetch from database
     if (!secretToVerify) {
-      const mfaSettings = await prisma.mFASettings.findUnique({
+      mfaSettings = await prisma.mFASettings.findUnique({
         where: { userId },
       });
-      
+
       if (!mfaSettings || !mfaSettings.secret) {
         throw new Error('MFA not enabled for this user');
       }
@@ -145,24 +146,44 @@ class MFAManager {
         }
         throw err;
       }
+    } else {
+      mfaSettings = await prisma.mFASettings.findUnique({
+        where: { userId },
+      });
     }
 
-    const verified = speakeasy.totp.verify({
+    const stepSeconds = 30;
+    const window = 2;
+    const result = speakeasy.totp.verifyDelta({
       secret: secretToVerify,
       encoding: 'base32',
       token,
-      window: 2
+      window,
+      step: stepSeconds,
     });
 
-    if (!verified) {
+    if (!result) {
       throw new Error('Invalid TOTP token');
     }
 
-    // Update last used timestamp
-    await prisma.mFASettings.update({
-      where: { userId },
-      data: { lastUsed: new Date() },
+    const acceptedStep = Math.floor(Date.now() / 1000 / stepSeconds) + result.delta;
+    const lastAcceptedStep = mfaSettings?.lastTotpStep ?? null;
+    if (lastAcceptedStep !== null && acceptedStep <= lastAcceptedStep) {
+      throw new Error('Invalid TOTP token');
+    }
+
+    // Persist the accepted step atomically with the successful verification.
+    const updated = await prisma.mFASettings.updateMany({
+      where: {
+        userId,
+        OR: [{ lastTotpStep: null }, { lastTotpStep: { lt: acceptedStep } }],
+      },
+      data: { lastUsed: new Date(), lastTotpStep: acceptedStep },
     });
+
+    if (updated.count !== 1) {
+      throw new Error('Invalid TOTP token');
+    }
 
     return true;
   }
