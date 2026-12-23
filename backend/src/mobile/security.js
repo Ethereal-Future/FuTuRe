@@ -143,7 +143,11 @@ class MobileSecurity {
     const nonce = await takeAttestationNonce(deviceId);
     try {
       if (evidence.platform === PLATFORM_ANDROID) {
-        const result = verifyPlayIntegrityToken(evidence.integrityToken, { expectedNonce: nonce });
+        const result = verifyPlayIntegrityToken(evidence.integrityToken, {
+          expectedNonce: nonce,
+          expectedDeviceId: deviceId,
+          expectedSessionId: evidence.sessionId ?? null,
+        });
         await prisma.deviceRegistry.update({
           where: { deviceId },
           data: {
@@ -162,6 +166,8 @@ class MobileSecurity {
           keyId: evidence.keyId,
           attestationObject: evidence.attestationObject,
           challenge: nonce,
+          expectedDeviceId: deviceId,
+          expectedSessionId: evidence.sessionId ?? null,
         });
         const verdict = 'APP_ATTEST_VERIFIED';
         await prisma.deviceRegistry.update({
@@ -196,7 +202,7 @@ class MobileSecurity {
    *   iOS: an App Attest assertion whose clientData.challenge is the current nonce.
    * @returns {Promise<{ verified: true, platform: string }>}
    */
-  async verifyHighRiskOperation(deviceId, proof = {}) {
+  async verifyHighRiskOperation(deviceId, proof = {}, sessionId = null) {
     const device = await prisma.deviceRegistry.findUnique({ where: { deviceId } });
     if (!device) throw new AttestationError('Unknown device', 'UNKNOWN_DEVICE', 404);
     if (device.isJailbroken) {
@@ -213,7 +219,11 @@ class MobileSecurity {
     const nonce = await takeAttestationNonce(deviceId);
     try {
       if (device.attestationPlatform === PLATFORM_ANDROID) {
-        const result = verifyPlayIntegrityToken(proof.integrityToken, { expectedNonce: nonce });
+        const result = verifyPlayIntegrityToken(proof.integrityToken, {
+          expectedNonce: nonce,
+          expectedDeviceId: deviceId,
+          expectedSessionId: sessionId,
+        });
         await prisma.deviceRegistry.update({
           where: { deviceId },
           data: { attestationVerdict: result.verdict, attestedAt: new Date() },
@@ -228,6 +238,8 @@ class MobileSecurity {
         expectedChallenge: nonce,
         publicKeyPem: device.appAttestPublicKey,
         previousCounter,
+        expectedDeviceId: deviceId,
+        expectedSessionId: sessionId,
       });
       // Compare-and-set so two racing assertions can't both advance from the same counter.
       const updated = await prisma.deviceRegistry.updateMany({
@@ -256,12 +268,17 @@ class MobileSecurity {
       if (!deviceId) {
         return res.status(401).json({ error: 'Device identity required', code: 'UNKNOWN_DEVICE' });
       }
+      const sessionId = req.mobile?.sessionId ?? req.session?.id ?? null;
       try {
-        await this.verifyHighRiskOperation(deviceId, {
-          integrityToken: req.headers['x-play-integrity-token'],
-          assertion: req.headers['x-app-attest-assertion'],
-          clientData: req.headers['x-app-attest-client-data'],
-        });
+        await this.verifyHighRiskOperation(
+          deviceId,
+          {
+            integrityToken: req.headers['x-play-integrity-token'],
+            assertion: req.headers['x-app-attest-assertion'],
+            clientData: req.headers['x-app-attest-client-data'],
+          },
+          sessionId,
+        );
         next();
       } catch (err) {
         const status = err instanceof AttestationError ? err.status : 403;

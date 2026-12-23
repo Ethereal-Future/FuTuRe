@@ -28,16 +28,36 @@ const SUBJECT_TYPES = {
 };
 
 /**
+ * Reject ASCII/control characters that are illegal in XML 1.0 text nodes.
+ * Allows tab (0x09), LF (0x0A), CR (0x0D) and all non-C0 control chars.
+ *
+ * @param {string} value
+ * @param {string} fieldName
+ */
+function assertNoControlChars(value, fieldName = 'field') {
+  // eslint-disable-next-line no-control-regex
+  const illegal = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
+  if (illegal.test(value)) {
+    throw new TypeError(`${fieldName} contains illegal XML control characters`);
+  }
+  return value;
+}
+
+/**
  * Escape a value for safe inclusion in XML text/attribute content.
+ * Rejects control characters to prevent malformed/unsafe XML.
  *
  * @param {*} value
+ * @param {string} [fieldName]
  * @returns {string}
  */
-function escapeXml(value) {
+function escapeXml(value, fieldName = 'field') {
   if (value === null || value === undefined) {
     return '';
   }
-  return String(value)
+  const str = String(value);
+  assertNoControlChars(str, fieldName);
+  return str
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -263,7 +283,14 @@ function generateFinCENXml(report, reportType) {
     '</BSAEFiling>',
   ];
 
-  return parts.join('\n');
+  const xml = parts.join('\n');
+  const validation = validateFinCENXml(xml);
+  if (!validation.valid) {
+    const error = new Error(`FinCEN XML schema validation failed: ${validation.errors.join('; ')}`);
+    error.validationErrors = validation.errors;
+    throw error;
+  }
+  return xml;
 }
 
 /**
@@ -364,7 +391,7 @@ function generateValidatedFinCENXml(report, reportType) {
   return xml;
 }
 
-module.exports = {
+export {
   FINCEN_SCHEMA_VERSION,
   ACTIVITY_CODES,
   SUBJECT_TYPES,
@@ -375,4 +402,19 @@ module.exports = {
   formatDateTime,
   formatAmount,
   escapeXml,
+  assertNoControlChars,
+};
+
+export default {
+  FINCEN_SCHEMA_VERSION,
+  ACTIVITY_CODES,
+  SUBJECT_TYPES,
+  generateFinCENXml,
+  validateFinCENXml,
+  generateValidatedFinCENXml,
+  formatDate,
+  formatDateTime,
+  formatAmount,
+  escapeXml,
+  assertNoControlChars,
 };

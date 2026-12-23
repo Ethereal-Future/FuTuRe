@@ -26,8 +26,18 @@ const IS_DEPLOYED = APP_ENV === 'production' || APP_ENV === 'staging';
 
 const CACHE_TTL_SECONDS = parseInt(process.env.SANCTIONS_CACHE_TTL ?? '3600', 10);
 const CACHE_PREFIX = 'sanctions:screen:';
+const DEFAULT_FUZZY_THRESHOLD = 0.85;
+
 // Similarity threshold above which a fuzzy match is flagged for manual review.
-const FUZZY_THRESHOLD = parseFloat(process.env.SANCTIONS_FUZZY_THRESHOLD ?? '0.85');
+// Read at call time so ops can tune without a code deploy.
+export function getFuzzyThreshold() {
+  const raw = process.env.SANCTIONS_FUZZY_THRESHOLD;
+  const parsed = raw === undefined || raw === '' ? NaN : Number(raw);
+  return Number.isFinite(parsed) ? parsed : DEFAULT_FUZZY_THRESHOLD;
+}
+
+// Backwards-compatible constant for modules that import it; prefer getFuzzyThreshold().
+const FUZZY_THRESHOLD = getFuzzyThreshold();
 
 if (!API_KEY && IS_DEPLOYED) {
   throw new Error(
@@ -120,6 +130,11 @@ export function doubleMetaphone(token) {
     .slice(0, 4);
 
   return { primary, secondary };
+}
+
+// Compatibility alias (issue #1855 / tests).
+export function doubleMetaphoneKeys(token) {
+  return doubleMetaphone(token);
 }
 
 /**
@@ -243,23 +258,41 @@ export function nameSimilarity(a, b) {
 /**
  * Map a similarity score to a confidence band.
  * @param {number} score
+ * @param {number} [threshold]
  * @returns {'High'|'Medium'|'Low'}
  */
-export function matchConfidence(score) {
+export function matchConfidence(score, threshold = getFuzzyThreshold()) {
   if (score >= 0.95) return 'High';
-  if (score >= FUZZY_THRESHOLD) return 'Medium';
+  if (score >= threshold) return 'Medium';
   return 'Low';
+}
+
+// Compatibility alias (issue #1855 / tests).
+export function scoreMatchConfidence(score, threshold = getFuzzyThreshold()) {
+  return matchConfidence(score, threshold);
+}
+
+/**
+ * Normalize a name for comparison/storage (lowercased, diacritics/punctuation stripped,
+ * honorifics removed, tokens sorted). Returns a canonical string.
+ * @param {string} name
+ * @returns {string}
+ */
+export function normalizeName(name) {
+  return normalizeAndTokenizeName(name).join(' ');
 }
 
 /**
  * Fuzzy-match a name against a sanctions list, including aliases.
  * @param {string} name
- * @param {Array<{ name: string, aliases?: string[] }>} sanctionsList
+ * @param {Array<{ name: string, aliases?: string[], id?: string }>} sanctionsList
  * @param {number} [threshold]
- * @returns {{ hit: boolean, match?: object, score?: number, confidence?: string, requiresReview?: boolean }}
+ * @returns {{ hit: boolean, matched: boolean, match?: object, matchedEntryId?: string|null, matchedName?: string, score?: number, confidence?: string, requiresReview?: boolean }}
  */
-export function matchesSanctionsList(name, sanctionsList, threshold = FUZZY_THRESHOLD) {
-  if (!name || !Array.isArray(sanctionsList)) return { hit: false };
+export function matchesSanctionsList(name, sanctionsList, threshold = getFuzzyThreshold()) {
+  if (!name || !Array.isArray(sanctionsList)) {
+    return { hit: false, matched: false, score: 0, matchedEntryId: null };
+  }
   let best = null;
   for (const entry of sanctionsList) {
     const candidates = [entry?.name, ...(entry?.aliases ?? [])].filter(Boolean);
@@ -270,11 +303,15 @@ export function matchesSanctionsList(name, sanctionsList, threshold = FUZZY_THRE
       }
     }
   }
-  if (!best || best.score < threshold) return { hit: false };
-  const confidence = matchConfidence(best.score);
+  if (!best || best.score < threshold) {
+    return { hit: false, matched: false, score: Number((best?.score ?? 0).toFixed(4)), matchedEntryId: null };
+  }
+  const confidence = matchConfidence(best.score, threshold);
   return {
     hit: true,
+    matched: true,
     match: best.entry,
+    matchedEntryId: best.entry?.id ?? null,
     matchedName: best.candidate,
     score: Number(best.score.toFixed(4)),
     confidence,
@@ -310,31 +347,75 @@ function cacheKey(fullName, nationality) {
 
 class SanctionsChecker {
   /**
+   * Persist a screening result for audit. Best-effort: never blocks screening.
+   * "Stores" score + matched entry id as required by issue #1855.
+   */
+  async _storeScreening({ subject, subjectType, result, nationality }) {
+    const record = {
+      subject: subject ?? null,
+      subjectType,
+      normalizedSubject: subjectType === 'name' ? normalizeName(subject || '') : (subject || '').trim().toLowerCase(),
+      nationality: nationality ?? null,
+      hit: Boolean(result.hit),
+      score: typeof result.score === 'number' ? result.score : (result.hit ? 1 : 0),
+      matchedEntryId: result.matchedEntryId ?? null,
+      source: result.source ?? null,
+      reason: result.reason ?? null,
+      screenedAt: new Date().toISOString(),
+    };
+    try {
+      if (prisma.sanctionsScreening?.create) {
+        await prisma.sanctionsScreening.create({ data: record });
+      } else {
+        // Fallback: append-style audit log when a dedicated table is not present.
+        sanctionsLogger.info('sanctions.screening.recorded', record);
+      }
+    } catch (err) {
+      sanctionsLogger.warn('sanctions.screening.store_failed', { error: err.message, ...record });
+    }
+    return record;
+  }
+
+  _finalize(result, meta = {}) {
+    const finalized = {
+      score: typeof result.score === 'number' ? result.score : (result.hit ? 1 : 0),
+      matchedEntryId: result.matchedEntryId ?? null,
+      ...result,
+    };
+    // fire-and-forget persistence; callers still get the result immediately.
+    void this._storeScreening({ ...meta, result: finalized });
+    return finalized;
+  }
+
+  /**
    * Screen a person against sanctions lists.
    * @param {string} fullName
    * @param {string} [nationality]
-   * @returns {Promise<{ hit: boolean, reason?: string, source?: string }>}
+   * @returns {Promise<{ hit: boolean, score: number, matchedEntryId: string|null, reason?: string, source?: string }>}
    */
   async check(fullName, nationality) {
     const key = cacheKey(fullName, nationality);
     try {
       const cached = await redis.get(key);
       if (cached) {
-        return JSON.parse(cached);
+        const parsed = JSON.parse(cached);
+        // Ensure cached results also carry required audit fields.
+        return { score: parsed.hit ? 1 : 0, matchedEntryId: null, ...parsed };
       }
     } catch (err) {
       sanctionsLogger.warn('sanctions.cache.read_failed', { error: err.message });
     }
 
     const result = await this._screen(fullName, nationality);
+    const finalized = this._finalize(result, { subject: fullName, subjectType: 'name', nationality });
 
     try {
-      await redis.set(key, JSON.stringify(result), 'EX', CACHE_TTL_SECONDS);
+      await redis.set(key, JSON.stringify(finalized), 'EX', CACHE_TTL_SECONDS);
     } catch (err) {
       sanctionsLogger.warn('sanctions.cache.write_failed', { error: err.message });
     }
 
-    return result;
+    return finalized;
   }
 
   async _screen(fullName, nationality) {
@@ -349,6 +430,8 @@ class SanctionsChecker {
     if (FAIL_MODE === 'closed') {
       return {
         hit: true,
+        score: 0,
+        matchedEntryId: null,
         reason: 'Sanctions screening is not configured — blocking pending manual review',
         source: 'SCREENING_UNCONFIGURED',
         screeningError: true,
@@ -356,42 +439,46 @@ class SanctionsChecker {
     }
     // No API key — warn and return clear (operator must configure for production)
     sanctionsLogger.warn('SANCTIONS_API_KEY not set; screening skipped. Configure for production.');
-    return { hit: false };
+    return { hit: false, score: 0, matchedEntryId: null };
   }
 
   /**
    * Screen a crypto address against the locally synchronized SanctionsEntity
    * table (populated daily by sanctionsSync.js).
    * @param {string} address
-   * @returns {Promise<{ hit: boolean, reason?: string, source?: string }>}
+   * @returns {Promise<{ hit: boolean, score: number, matchedEntryId: string|null, reason?: string, source?: string }>}
    */
   async checkCryptoAddress(address) {
-    if (!address) return { hit: false };
+    if (!address) return { hit: false, score: 0, matchedEntryId: null };
     const normalized = address.trim().toLowerCase();
     try {
       const match = await prisma.sanctionsEntity.findFirst({
         where: { cryptoAddresses: { has: normalized } },
-        select: { name: true, source: true },
+        select: { id: true, name: true, source: true },
       });
       if (match) {
-        return {
+        return this._finalize({
           hit: true,
+          score: 1,
+          matchedEntryId: match.id ?? null,
           reason: `Matched sanctioned crypto address: ${match.name}`,
           source: match.source ?? 'OFAC',
-        };
+        }, { subject: address, subjectType: 'crypto' });
       }
-      return { hit: false };
+      return this._finalize({ hit: false, score: 0, matchedEntryId: null }, { subject: address, subjectType: 'crypto' });
     } catch (err) {
       logger.error('sanctions.crypto.lookup_failed', { error: err.message, appEnv: APP_ENV, failMode: FAIL_MODE });
       if (FAIL_MODE === 'closed') {
-        return {
+        return this._finalize({
           hit: true,
+          score: 0,
+          matchedEntryId: null,
           reason: `Sanctions database unavailable (${err.message}) — blocking pending manual review`,
           source: 'SCREENING_ERROR',
           screeningError: true,
-        };
+        }, { subject: address, subjectType: 'crypto' });
       }
-      return { hit: false, warning: `Sanctions database unavailable: ${err.message}` };
+      return this._finalize({ hit: false, score: 0, matchedEntryId: null, warning: `Sanctions database unavailable: ${err.message}` }, { subject: address, subjectType: 'crypto' });
     }
   }
 
@@ -410,6 +497,8 @@ class SanctionsChecker {
         if (FAIL_MODE === 'closed') {
           return {
             hit: true,
+            score: 0,
+            matchedEntryId: null,
             reason: `Sanctions API returned ${status} — blocking pending manual review`,
             source: 'SCREENING_ERROR',
             screeningError: true,
@@ -417,7 +506,7 @@ class SanctionsChecker {
         }
         sanctionsLogger.error('API error', { status, body });
         // Fail open with a warning — operator should decide fail-closed policy
-        return { hit: false, warning: `Sanctions API returned ${status}` };
+        return { hit: false, score: 0, matchedEntryId: null, warning: `Sanctions API returned ${status}` };
       }
 
       const matches = body?.results?.[0]?.matches ?? [];
@@ -425,23 +514,27 @@ class SanctionsChecker {
         const top = matches[0];
         return {
           hit: true,
+          score: typeof top.score === 'number' ? top.score : Number(top.score ?? 0),
+          matchedEntryId: top.id ?? top.entityId ?? top.listId ?? null,
           reason: `Matched sanctions entry: ${top.name} (score: ${top.score}, lists: ${top.sources?.join(', ')})`,
           source: top.sources?.[0] ?? 'UNKNOWN',
         };
       }
-      return { hit: false };
+      return { hit: false, score: 0, matchedEntryId: null };
     } catch (err) {
       logger.error('sanctions.api.call_failed', { error: err.message, appEnv: APP_ENV, failMode: FAIL_MODE });
       if (FAIL_MODE === 'closed') {
         return {
           hit: true,
+          score: 0,
+          matchedEntryId: null,
           reason: `Sanctions API unavailable (${err.message}) — blocking pending manual review`,
           source: 'SCREENING_ERROR',
           screeningError: true,
         };
       }
       sanctionsLogger.error('API call failed', { error: err.message });
-      return { hit: false, warning: `Sanctions API unavailable: ${err.message}` };
+      return { hit: false, score: 0, matchedEntryId: null, warning: `Sanctions API unavailable: ${err.message}` };
     }
   }
 }

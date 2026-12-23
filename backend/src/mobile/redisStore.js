@@ -231,6 +231,83 @@ export async function redisSetMembers(setKey) {
   return [...(memorySets.get(setKey) ?? [])];
 }
 
+// ── Denylist / nonce helpers (issues #1867, #1868) ──────────────────────────
+
+/**
+ * Add `key` to the denylist for `ttlSeconds`. Used to invalidate cached JWTs
+ * for revoked mobile sessions (issue #1867): the entry expires automatically
+ * once the access token would have expired anyway.
+ *
+ * Fail-open like `redisSet`: a Redis outage still records the entry in the
+ * in-process store so single-instance deployments keep working.
+ */
+export async function redisSetDenylistEntry(key, ttlSeconds) {
+  const ttl = Math.max(1, Math.ceil(ttlSeconds));
+  if (isRedisAvailable()) {
+    const result = await tryRedis('set', (client) => client.set(key, '1', 'EX', ttl));
+    if (result.ok) return;
+  }
+  memorySet(key, '1', ttl);
+}
+
+/**
+ * @param {string} key
+ * @returns {Promise<boolean>} True when `key` is present in the denylist (and not expired).
+ */
+export async function redisIsDenylisted(key) {
+  if (isRedisAvailable()) {
+    const result = await tryRedis('exists', (client) => client.exists(key));
+    if (result.ok) return Number(result.value) > 0;
+  }
+  return memoryGet(key) !== null;
+}
+
+/**
+ * Set `key` to `value` only if it does not already exist, with a TTL. Used for
+ * attestation nonce replay protection (issue #1868).
+ *
+ * Fail-closed: unlike get/set this does NOT fall back silently on a Redis
+ * error — the error is rethrown so a caller can never mistake "Redis
+ * unavailable" for "nonce was fresh". While the breaker is open, values
+ * written during the outage live in the in-process store and are checked
+ * there.
+ *
+ * @param {string} key
+ * @param {string} value
+ * @param {number} ttlSeconds
+ * @returns {Promise<boolean>} True when the key was newly set, false when it already existed.
+ */
+export async function redisSetIfAbsent(key, value, ttlSeconds) {
+  const ttl = Math.max(1, Math.ceil(ttlSeconds));
+  if (isRedisAvailable()) {
+    let reply;
+    try {
+      reply = await redisBackend.client.set(key, value, 'EX', ttl, 'NX');
+    } catch (err) {
+      recordFailure('setnx', err);
+      throw err;
+    }
+    recordSuccess();
+    if (reply !== null && reply !== undefined) return true;
+    // Fall through: the key may have been written locally while the breaker was open.
+  }
+  if (memoryGet(key) !== null) return false;
+  memorySet(key, value, ttl);
+  return true;
+}
+
+/**
+ * @param {string} key
+ * @returns {Promise<boolean>} True when `key` exists (and has not expired).
+ */
+export async function redisHasKey(key) {
+  if (isRedisAvailable()) {
+    const result = await tryRedis('exists', (client) => client.exists(key));
+    if (result.ok) return Number(result.value) > 0;
+  }
+  return memoryGet(key) !== null;
+}
+
 // ── Mobile sessions: Redis read-through with PostgreSQL fallback (#1385) ───
 
 // Same key layout as auth/sessionStore.js, so revocations there invalidate

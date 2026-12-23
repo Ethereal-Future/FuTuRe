@@ -13,6 +13,24 @@ const REDIS_QUEUE_TTL_SECONDS = 60 * 60 * 24;
 export const MAX_OFFLINE_QUEUE_ITEMS = 50;
 /** Maximum serialized size of a single queued transaction (bytes). */
 export const MAX_PAYLOAD_BYTES = 10_000;
+/** Default age (ms) after which a pending item is considered expired. */
+export const DEFAULT_QUEUE_ITEM_TTL_MS = 60 * 60 * 24 * 7; // 7 days
+
+/**
+ * Typed error thrown when a user's offline queue is at capacity.
+ * Callers must surface this to the client instead of assuming the
+ * transaction was queued.
+ */
+export class QueueFullError extends Error {
+  constructor(userId, capacity = MAX_OFFLINE_QUEUE_ITEMS) {
+    super(`Offline queue limit reached (max ${capacity} items)`);
+    this.name = 'QueueFullError';
+    this.code = 'queue_full';
+    this.status = 429;
+    this.userId = userId;
+    this.capacity = capacity;
+  }
+}
 
 /**
  * Validate that a transaction payload is within the accepted byte budget.
@@ -23,9 +41,11 @@ export function validatePayloadSize(transaction) {
   const bytes = Buffer.byteLength(JSON.stringify(transaction ?? null), 'utf8');
   if (bytes > MAX_PAYLOAD_BYTES) {
     const err = new Error(
-      `Offline transaction payload too large (max ${MAX_PAYLOAD_BYTES} bytes)`,
+      `Offline transaction payload too large (${bytes} bytes, max ${MAX_PAYLOAD_BYTES} bytes)`,
     );
     err.code = 'OFFLINE_QUEUE_PAYLOAD_TOO_LARGE';
+    err.actualBytes = bytes;
+    err.maxBytes = MAX_PAYLOAD_BYTES;
     throw err;
   }
   return bytes;
@@ -146,11 +166,7 @@ class OfflineQueue {
       .get(userId)
       .filter((i) => i.status === 'pending').length;
     if (pendingCount >= MAX_OFFLINE_QUEUE_ITEMS) {
-      const err = new Error(
-        `Offline queue limit reached (max ${MAX_OFFLINE_QUEUE_ITEMS} items)`,
-      );
-      err.code = 'OFFLINE_QUEUE_LIMIT_EXCEEDED';
-      throw err;
+      throw new QueueFullError(userId, MAX_OFFLINE_QUEUE_ITEMS);
     }
 
     const item = {
@@ -168,6 +184,79 @@ class OfflineQueue {
 
   getQueue(userId) {
     return this.queues.get(userId) || [];
+  }
+
+  /** Number of pending items currently queued for a user. */
+  getDepth(userId) {
+    return this.getQueue(userId).filter((i) => i.status === 'pending').length;
+  }
+
+  /** Maximum number of pending items a user may queue. */
+  getCapacity() {
+    return MAX_OFFLINE_QUEUE_ITEMS;
+  }
+
+  /** Queue depth, capacity and remaining slots for a user. */
+  getStats(userId) {
+    const depth = this.getDepth(userId);
+    const capacity = this.getCapacity();
+    return {
+      depth,
+      capacity,
+      remaining: Math.max(0, capacity - depth),
+      isFull: depth >= capacity,
+    };
+  }
+
+  /**
+   * Explicitly evict expired pending items for a user.
+   * Requires `confirm === true`; only items older than `ttlMs` are removed,
+   * so non-expired items are never dropped.
+   *
+   * @param {string} userId
+   * @param {{ confirm?: boolean, ttlMs?: number, now?: Date }} [options]
+   * @returns {{ evicted: number, evictedIds: string[], depth: number, capacity: number }}
+   */
+  evictExpired(userId, options = {}) {
+    const { confirm, ttlMs = DEFAULT_QUEUE_ITEM_TTL_MS, now = new Date() } = options;
+    if (confirm !== true) {
+      const err = new Error(
+        'Evicting expired queue items requires explicit confirmation (confirm: true)',
+      );
+      err.code = 'OFFLINE_QUEUE_EVICTION_UNCONFIRMED';
+      throw err;
+    }
+
+    const queue = this.getQueue(userId);
+    const cutoff = now.getTime() - ttlMs;
+    const evictedIds = [];
+    const kept = [];
+    for (const item of queue) {
+      const enqueuedAt = new Date(item.enqueuedAt).getTime();
+      if (item.status === 'pending' && enqueuedAt < cutoff) {
+        evictedIds.push(item.id);
+      } else {
+        kept.push(item);
+      }
+    }
+
+    if (evictedIds.length > 0) {
+      this.queues.set(userId, kept);
+      if (this.persistenceEnabled) {
+        Promise.resolve(
+          prisma.mobileOfflineQueueItem
+            .deleteMany({ where: { userId, id: { in: evictedIds } } })
+            .then(() => this._mirrorToRedis(userId)),
+        ).catch(() => {});
+      }
+    }
+
+    return {
+      evicted: evictedIds.length,
+      evictedIds,
+      depth: this.getDepth(userId),
+      capacity: this.getCapacity(),
+    };
   }
 
   async _persistStatus(item) {

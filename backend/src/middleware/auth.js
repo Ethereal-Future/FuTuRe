@@ -1,5 +1,6 @@
 import { verifyToken } from '../auth/tokens.js';
 import { getActiveSession } from '../auth/sessionStore.js';
+import { isSessionTokenRevoked } from '../mobile/sessions.js';
 import prisma from '../db/client.js';
 
 // RFC 6750 Bearer scheme with a three-part JWT (header.payload.signature).
@@ -34,6 +35,11 @@ export async function requireAuth(req, res, next) {
       // Mobile sessions are bound to the device they were issued to (#1381).
       if (session.deviceId && session.deviceId !== req.headers['x-device-id']) {
         return unauthorized(res, 'Session is not bound to this device', 'SESSION_DEVICE_MISMATCH');
+      }
+      // Cached access tokens for revoked mobile sessions are rejected
+      // immediately rather than waiting for natural expiry (#1867).
+      if (await isSessionTokenRevoked(payload.sid, payload)) {
+        return unauthorized(res, 'Session expired or revoked', 'SESSION_REVOKED');
       }
     }
   } catch {

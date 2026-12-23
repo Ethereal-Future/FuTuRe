@@ -15,6 +15,7 @@
 import prisma from '../db/client.js';
 import { RedisBackend } from '../cache/redis.js';
 import logger from '../config/logger.js';
+import { denylistSession, isSessionDenylisted } from '../mobile/sessionDenylist.js';
 
 export const LAST_ACTIVE_THROTTLE_MS = 15 * 60 * 1000;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -22,6 +23,19 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const redis = new RedisBackend(process.env.REDIS_URL || null);
 const connected = redis.connect();
 const key = (id) => `session:${id}`;
+
+/**
+ * Check whether a session id has been denylisted (revoked) for mobile JWT
+ * authentication. Denylist entries expire automatically after the access
+ * token lifetime.
+ *
+ * @param {string} sessionId
+ * @returns {Promise<boolean>}
+ */
+export async function isSessionRevoked(sessionId) {
+  if (!sessionId) return false;
+  return isSessionDenylisted(sessionId);
+}
 
 export class SessionDeviceMismatchError extends Error {
   constructor(message = 'Session is not bound to this device') {
@@ -164,6 +178,11 @@ export async function revokeSession(sessionId, userId) {
     data: { revokedAt: new Date() },
   });
   await invalidate([sessionId]);
+  if (result.count > 0) {
+    await denylistSession(sessionId).catch((err) =>
+      logger.warn('session.denylist.failed', { sessionId, error: err.message }),
+    );
+  }
   return result.count > 0;
 }
 
@@ -194,5 +213,14 @@ export async function revokeAllSessions(userId, exceptSessionId = null) {
   });
 
   await invalidate(revokedIds);
+  if (revokedIds.length > 0) {
+    await Promise.all(
+      revokedIds.map((id) =>
+        denylistSession(id).catch((err) =>
+          logger.warn('session.denylist.failed', { sessionId: id, error: err.message }),
+        ),
+      ),
+    );
+  }
   return revokedIds.length;
 }

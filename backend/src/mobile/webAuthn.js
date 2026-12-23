@@ -4,6 +4,7 @@ import prisma from '../db/client.js';
 import { redisSet, redisGetDelete } from './redisStore.js';
 import { parseAuthenticatorData } from './authenticatorData.js';
 import mobileAuth from './auth.js';
+import { emitSecurityEvent } from './security.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'mobile-secret';
 const RP_ID = process.env.WEBAUTHN_RP_ID || 'localhost';
@@ -354,16 +355,46 @@ export async function verifyAuthentication(sessionId, assertion, options = {}) {
   if (!valid) throw new WebAuthnError('WebAuthn signature verification failed', 'SignatureInvalid');
 
   // Signature counter must strictly increase; a non-increasing value means a
-  // cloned authenticator or a replayed assertion. Authenticators that don't
-  // implement counters report 0 forever, which is allowed.
+  // cloned authenticator or a replayed assertion (issue #1869).
+  //
+  // Escape hatch: authenticators that don't implement counters report 0
+  // forever. When both the stored and incoming counters are 0 the credential
+  // is treated as counter-less and authentication is allowed.
   const storedCounter = Number(stored.counter);
-  if ((parsed.signCount !== 0 || storedCounter !== 0) && parsed.signCount <= storedCounter) {
+  const incomingCounter = Number(parsed.signCount);
+  const counterless = storedCounter === 0 && incomingCounter === 0;
+  if (!counterless && incomingCounter < storedCounter) {
+    // A regression is a strong signal of a cloned authenticator: revoke the
+    // credential so it can no longer be used, emit a security event, and
+    // reject the assertion.
+    await prisma.webAuthnCredential.update({
+      where: { credentialId },
+      data: { revoked: true, revokedAt: new Date(), revokedReason: 'counter_regression' },
+    });
+    await emitSecurityEvent({
+      type: 'webauthn_counter_regression',
+      severity: 'critical',
+      userId: entry.userId,
+      credentialId,
+      storedCounter,
+      incomingCounter,
+      message: 'WebAuthn signature counter regressed; credential revoked (possible cloned authenticator)',
+    });
+    throw new WebAuthnError(
+      'Authenticator signature counter regressed — credential revoked',
+      'CounterRegression',
+    );
+  }
+  if (!counterless && incomingCounter <= storedCounter) {
     throw new WebAuthnError('Authenticator signature counter did not increase', 'CounterReplay');
   }
-  await prisma.webAuthnCredential.update({
-    where: { credentialId },
-    data: { counter: BigInt(parsed.signCount) },
-  });
+  // Only persist the counter after all validation has succeeded.
+  if (!counterless) {
+    await prisma.webAuthnCredential.update({
+      where: { credentialId },
+      data: { counter: BigInt(incomingCounter) },
+    });
+  }
 
   if (options.deviceId) {
     return mobileAuth.issueSessionToken(entry.userId, options.deviceId, options.device, {

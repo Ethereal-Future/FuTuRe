@@ -32,7 +32,7 @@ export function computeAuditHash({ prevHash, eventType, userId, metadata, create
  *  - deleted rows (broken prevHash linkage)
  *  - reordered rows (broken linkage / timestamp ordering)
  *
- * @returns {{ valid: boolean, checked: number, errors: Array<object> }}
+ * @returns {{ valid: boolean, checked: number, errors: Array<object>, firstFailure: object|null }}
  */
 export async function verifyAuditChain() {
   const entries = await prisma.complianceAuditLog.findMany({
@@ -44,6 +44,7 @@ export async function verifyAuditChain() {
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
+    const previousEntry = i > 0 ? entries[i - 1] : null;
 
     // Verify linkage to the previous entry (genesis has no prevHash).
     if (i === 0) {
@@ -51,16 +52,31 @@ export async function verifyAuditChain() {
         errors.push({
           id: entry.id,
           index: i,
+          type: 'GENESIS_PREV_HASH',
           reason: 'genesis entry has a non-null prevHash',
+          expectedPrevHash: null,
+          actualPrevHash: entry.prevHash,
+          expectedHash: null,
+          storedHash: entry.currentHash,
+          gap: null,
         });
       }
     } else if (entry.prevHash !== expectedPrevHash) {
       errors.push({
         id: entry.id,
         index: i,
+        type: 'BROKEN_LINK',
         reason: 'prevHash does not match previous entry currentHash (possible deletion or reorder)',
-        expected: expectedPrevHash,
-        actual: entry.prevHash,
+        expectedPrevHash,
+        actualPrevHash: entry.prevHash,
+        expectedHash: expectedPrevHash,
+        storedHash: entry.prevHash,
+        gap: {
+          afterId: previousEntry?.id ?? null,
+          beforeId: entry.id,
+          afterIndex: i - 1,
+          beforeIndex: i,
+        },
       });
     }
 
@@ -77,42 +93,65 @@ export async function verifyAuditChain() {
       errors.push({
         id: entry.id,
         index: i,
+        type: 'HASH_MISMATCH',
         reason: 'currentHash mismatch (entry has been mutated)',
-        expected: recomputed,
-        actual: entry.currentHash,
+        expectedPrevHash,
+        actualPrevHash: entry.prevHash,
+        expectedHash: recomputed,
+        storedHash: entry.currentHash,
+        gap: previousEntry ? { afterId: previousEntry.id, beforeId: entry.id, afterIndex: i - 1, beforeIndex: i } : null,
       });
     }
 
     expectedPrevHash = entry.currentHash;
   }
 
+  const firstFailure = errors.length > 0
+    ? {
+        index: errors[0].index,
+        id: errors[0].id,
+        expectedHash: errors[0].expectedHash,
+        storedHash: errors[0].storedHash,
+        reason: errors[0].reason,
+        gap: errors[0].gap ?? null,
+      }
+    : null;
+
   return {
     valid: errors.length === 0,
     checked: entries.length,
     errors,
+    firstFailure,
   };
 }
 
 async function main() {
   try {
     const result = await verifyAuditChain();
+    const summary = {
+      valid: result.valid,
+      checked: result.checked,
+      errorCount: result.errors.length,
+      firstFailure: result.firstFailure,
+      errors: result.errors,
+    };
 
     if (result.valid) {
-      console.log(
-        `Compliance audit chain verified: ${result.checked} entr${result.checked === 1 ? 'y' : 'ies'} intact.`
-      );
+      console.log(JSON.stringify(summary, null, 2));
       process.exitCode = 0;
     } else {
-      console.error(
-        `Compliance audit chain verification FAILED: ${result.errors.length} issue(s) across ${result.checked} entries.`
-      );
-      for (const err of result.errors) {
-        console.error(`  - [${err.index}] ${err.id}: ${err.reason}`);
-      }
+      console.error(JSON.stringify(summary, null, 2));
       process.exitCode = 1;
     }
   } catch (err) {
-    console.error('Failed to verify compliance audit chain:', err);
+    const summary = {
+      valid: false,
+      checked: 0,
+      errorCount: 1,
+      firstFailure: null,
+      errors: [{ reason: err?.message || String(err) }],
+    };
+    console.error(JSON.stringify(summary, null, 2));
     process.exitCode = 1;
   } finally {
     await prisma.$disconnect();

@@ -11,6 +11,17 @@ export const BIOMETRIC_CHALLENGE_TTL_SECONDS = 60;
 const TRANSACTION_HASH_RE = /^[0-9a-f]{64}$/i;
 
 const challengeKey = (challengeId) => `mobile:biometric:tx-challenge:${challengeId}`;
+const revokedTokenKey = (jti) => `mobile:token:revoked:${jti}`;
+const revokedSessionKey = (sessionId) => `mobile:session:revoked:${sessionId}`;
+
+export class SessionRevokedError extends Error {
+  constructor(message = 'Session has been revoked') {
+    super(message);
+    this.name = 'SessionRevokedError';
+    this.code = 'SESSION_REVOKED';
+    this.status = 401;
+  }
+}
 
 export class BiometricAuthError extends Error {
   constructor(message, code) {
@@ -227,6 +238,9 @@ class MobileAuth {
    * Create a device-bound session row (issue #1381) and sign a JWT that
    * references it via `sid`. The token is only honoured when presented
    * together with a matching `X-Device-Id` while the session is active.
+   *
+   * Each token also carries a unique `jti` so it can be individually
+   * denylisted (issue #1867) when its session is revoked.
    */
   async issueSessionToken(userId, deviceId, device = {}, extraClaims = {}) {
     if (!deviceId) throw new Error('deviceId is required to issue a mobile token');
@@ -234,16 +248,83 @@ class MobileAuth {
       ...device,
       ttlMs: TOKEN_TTL_SECONDS * 1000,
     });
+    const jti = crypto.randomUUID();
     const token = jwt.sign(
-      { type: 'mobile', ...extraClaims, userId, deviceId, sid: sessionId },
+      { type: 'mobile', ...extraClaims, userId, deviceId, sid: sessionId, jti },
       JWT_SECRET,
       { expiresIn: TOKEN_TTL_SECONDS },
     );
-    return { token, expiresIn: TOKEN_TTL_SECONDS, sessionId };
+    return { token, expiresIn: TOKEN_TTL_SECONDS, sessionId, jti };
   }
 
-  verifyToken(token) {
-    return jwt.verify(token, JWT_SECRET);
+  /**
+   * Denylist a token (by `jti`) and its session for the remaining access
+   * token lifetime, so revocation takes effect on the very next request.
+   * Entries expire automatically once the token would have expired anyway.
+   */
+  async revokeSessionTokens(sessionId, jti, ttlSeconds = TOKEN_TTL_SECONDS) {
+    const ttl = Math.max(1, Math.ceil(ttlSeconds));
+    if (sessionId) {
+      await redisSet(revokedSessionKey(sessionId), { revokedAt: Date.now() }, ttl);
+    }
+    if (jti) {
+      await redisSet(revokedTokenKey(jti), { revokedAt: Date.now() }, ttl);
+    }
+  }
+
+  /**
+   * Verify a mobile token and ensure its session has not been revoked.
+   * Rejects tokens whose `jti` or `sid` is denylisted, or whose session
+   * row is no longer active.
+   */
+  async verifyToken(token) {
+    const payload = jwt.verify(token, JWT_SECRET);
+    if (payload && payload.type === 'mobile') {
+      if (payload.jti) {
+        const revoked = await redisGetDelete(revokedTokenKey(payload.jti));
+        if (revoked) throw new SessionRevokedError();
+      }
+      if (payload.sid) {
+        const sessionRevoked = await redisGetDelete(revokedSessionKey(payload.sid));
+        if (sessionRevoked) throw new SessionRevokedError();
+        if (typeof mobileSessions.isActive === 'function') {
+          const active = await mobileSessions.isActive(payload.sid);
+          if (!active) throw new SessionRevokedError();
+        }
+      }
+    }
+    return payload;
+  }
+
+  /**
+   * Refresh a mobile session token. Refuses to issue a new token when the
+   * underlying session has been revoked or denylisted.
+   */
+  async refreshToken(token) {
+    const payload = await this.verifyToken(token);
+    if (!payload || payload.type !== 'mobile' || !payload.sid) {
+      throw new SessionRevokedError('Token is not a refreshable mobile session token');
+    }
+    const session = typeof mobileSessions.get === 'function'
+      ? await mobileSessions.get(payload.sid)
+      : null;
+    if (session && session.revoked) {
+      await this.revokeSessionTokens(payload.sid, payload.jti);
+      throw new SessionRevokedError();
+    }
+    const jti = crypto.randomUUID();
+    const newToken = jwt.sign(
+      {
+        type: 'mobile',
+        userId: payload.userId,
+        deviceId: payload.deviceId,
+        sid: payload.sid,
+        jti,
+      },
+      JWT_SECRET,
+      { expiresIn: TOKEN_TTL_SECONDS },
+    );
+    return { token: newToken, expiresIn: TOKEN_TTL_SECONDS, sessionId: payload.sid, jti };
   }
 }
 

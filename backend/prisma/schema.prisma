@@ -10,8 +10,8 @@ datasource db {
 
 model User {
   id                     String                  @id @default(uuid())
-  publicKey              String                  @unique
-  username               String?                 @unique
+  publicKey              String
+  username               String?
   passwordHash           String?
   createdAt              DateTime                @default(now())
   updatedAt              DateTime                @updatedAt
@@ -39,6 +39,9 @@ model User {
   recoveryCodes          RecoveryCode[]
   recoveryRequests       RecoveryRequest[]
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique indexes
+  // `users_public_key_live_key` and `users_username_live_key`
+  // (WHERE deleted_at IS NULL) are created in the migration.
   @@index([deletedAt])
   @@index([amlStatus])
   @@index([stellarAccountStatus])
@@ -46,7 +49,7 @@ model User {
 
 model Transaction {
   id            String         @id @default(uuid())
-  hash          String         @unique
+  hash          String
   assetCode     String         @default("XLM")
   amount        Decimal
   ledger        Int?
@@ -66,6 +69,9 @@ model Transaction {
   retryHistory  RetryAttempt[]
   amlAlerts     AMLAlert[]
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `transactions_hash_live_key` (WHERE deleted_at IS NULL) is created in the
+  // migration.
   @@index([deletedAt])
   @@index([senderId, createdAt])
   @@index([recipientId, createdAt])
@@ -84,17 +90,23 @@ model RetryAttempt {
 }
 
 model Setting {
-  id              String   @id @default(uuid())
-  userId          String   @unique
-  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  defaultAsset    String   @default("XLM")
-  notificationsOn Boolean  @default(true)
+  id              String    @id @default(uuid())
+  userId          String
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  defaultAsset    String    @default("XLM")
+  notificationsOn Boolean   @default(true)
   accountLabel    String?
-  federationAddress String? @unique
+  federationAddress String?
+  deletedAt       DateTime?
   // XLM amount above which a WebAuthn biometric re-auth is required before a
   // payment is confirmed. Null falls back to the server default (issue #808).
   biometricReauthThreshold Float?
   updatedAt       DateTime @updatedAt
+
+  // Soft-delete-aware uniqueness (issue #1863): partial unique indexes
+  // `settings_user_id_live_key` and `settings_federation_address_live_key`
+  // (WHERE deleted_at IS NULL) are created in the migration.
+  @@index([deletedAt])
 }
 
 enum UserRole {
@@ -177,9 +189,10 @@ model Notification {
 }
 
 model NotificationPreference {
-  id                        String   @id @default(uuid())
-  userId                    String   @unique
-  user                      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id                        String    @id @default(uuid())
+  userId                    String
+  user                      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deletedAt                 DateTime?
   // Locale used to render notification templates for this user (issue #1145).
   // BCP 47 language tag, e.g. "en", "ar", "fr". Defaults to "en".
   locale                    String   @default("en")
@@ -200,12 +213,18 @@ model NotificationPreference {
   lastLowBalanceAlertLevel  Decimal?
   lastBalanceCheckedAt      DateTime?
   updatedAt                 DateTime @updatedAt
+
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `notification_preferences_user_id_live_key` (WHERE deleted_at IS NULL) is
+  // created in the migration.
+  @@index([deletedAt])
 }
 
 model KYCRecord {
-  id             String   @id @default(uuid())
-  userId         String   @unique
-  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id             String    @id @default(uuid())
+  userId         String
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deletedAt      DateTime?
   status         String   @default("PENDING")
   fullName       String
   dateOfBirth    DateTime
@@ -220,7 +239,11 @@ model KYCRecord {
   submittedAt    DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `kyc_records_user_id_live_key` (WHERE deleted_at IS NULL) is created in the
+  // migration.
   @@index([status])
+  @@index([deletedAt])
 }
 
 model AMLAlert {
@@ -241,16 +264,21 @@ model AMLAlert {
 }
 
 model WebAuthnCredential {
-  id           String   @id @default(uuid())
+  id           String    @id @default(uuid())
   userId       String
-  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  credentialId String   @unique
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  credentialId String
   publicKey    String
-  counter      BigInt   @default(0)
+  counter      BigInt    @default(0)
   deviceName   String?
-  createdAt    DateTime @default(now())
+  createdAt    DateTime  @default(now())
+  deletedAt    DateTime?
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `webauthn_credentials_credential_id_live_key` (WHERE deleted_at IS NULL)
+  // is created in the migration.
   @@index([userId])
+  @@index([deletedAt])
 }
 
 model AuditLog {
@@ -290,15 +318,20 @@ model ClientError {
 }
 
 model Contact {
-  id        String   @id @default(uuid())
+  id        String    @id @default(uuid())
   userId    String
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   name      String
   address   String
-  createdAt DateTime @default(now())
+  createdAt DateTime  @default(now())
+  deletedAt DateTime?
 
-  @@unique([userId, address])
+  // Soft-delete-aware uniqueness (issue #1863): the partial unique index
+  // `contacts_user_id_address_live_key` (WHERE deleted_at IS NULL) is created
+  // in the migration, so a soft-deleted contact's natural key can be recreated
+  // while live duplicates still fail.
   @@index([userId])
+  @@index([userId, deletedAt])
 }
 
 model MFASettings {
@@ -311,6 +344,20 @@ model MFASettings {
   updatedAt     DateTime  @updatedAt
   lastUsed      DateTime?
   lastTotpStep  Int?
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  secret    String?   // encrypted TOTP secret
+  enabled   Boolean   @default(false)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  lastUsed  DateTime?
+  deletedAt DateTime?
+
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `mfa_settings_user_id_live_key` (WHERE deleted_at IS NULL) is created in
+  // the migration.
+  @@index([deletedAt])
 }
 
 model RecoveryCode {
@@ -353,17 +400,22 @@ model Session {
 // provider reports as expired or unregistered are pruned after each
 // broadcast (issue #1384).
 model UserDevice {
-  id        String   @id @default(uuid())
+  id        String    @id @default(uuid())
   userId    String
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   deviceId  String
-  token     String   @unique
-  platform  String   // "ios" (APNS) | "android" (FCM)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  token     String
+  platform  String    // "ios" (APNS) | "android" (FCM)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `user_devices_token_live_key` (WHERE deleted_at IS NULL) is created in the
+  // migration.
   @@index([userId])
   @@index([userId, deviceId])
+  @@index([deletedAt])
 }
 
 // Immutable audit trail for all admin actions (no UPDATE/DELETE should be issued against this table)
@@ -387,20 +439,25 @@ model AdminAuditLog {
 // backend/src/security/oauth2.js. Stores registered OAuth2 clients
 // (first-party and partner integrations).
 model OAuth2Client {
-  id           String   @id @default(uuid())
-  clientId     String   @unique
+  id           String    @id @default(uuid())
+  clientId     String
+  deletedAt    DateTime?
   /// bcrypt/argon2id hash of the client secret. Never store the raw secret.
   /// Existing plaintext values must be converted to hashes by the migration
   /// before this column is used for authentication (see oauth2.js).
   clientSecretHash String
   redirectUris String[]
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
 
   authorizationCodes OAuth2AuthorizationCode[]
   tokens             OAuth2Token[]
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `oauth2_clients_client_id_live_key` (WHERE deleted_at IS NULL) is created
+  // in the migration.
   @@index([clientId])
+  @@index([deletedAt])
 }
 
 // OAuth2 authorization codes – replaces the in-memory Map in
@@ -408,7 +465,8 @@ model OAuth2Client {
 // that are exchanged for access/refresh tokens.
 model OAuth2AuthorizationCode {
   id        String        @id @default(uuid())
-  code      String        @unique
+  code      String
+  deletedAt DateTime?
   clientId  String
   client    OAuth2Client  @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
   userId    String
@@ -418,9 +476,13 @@ model OAuth2AuthorizationCode {
   expiresAt DateTime
   createdAt DateTime      @default(now())
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `oauth2_authorization_codes_code_live_key` (WHERE deleted_at IS NULL) is
+  // created in the migration.
   @@index([code])
   @@index([clientId])
   @@index([expiresAt])
+  @@index([deletedAt])
 }
 
 // OAuth2 access and refresh tokens – replaces the in-memory Map in
@@ -428,7 +490,8 @@ model OAuth2AuthorizationCode {
 // (90 days default) to comply with security best practices.
 model OAuth2Token {
   id           String       @id @default(uuid())
-  refreshToken String       @unique
+  refreshToken String
+  deletedAt    DateTime?
   clientId     String
   client       OAuth2Client @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
   userId       String
@@ -437,10 +500,14 @@ model OAuth2Token {
   expiresAt    DateTime
   revokedAt    DateTime?
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `oauth2_tokens_refresh_token_live_key` (WHERE deleted_at IS NULL) is
+  // created in the migration.
   @@index([refreshToken])
   @@index([clientId])
   @@index([userId])
   @@index([expiresAt])
+  @@index([deletedAt])
 }
 
 enum IncidentType {
@@ -469,7 +536,8 @@ enum IncidentSeverity {
 // for security incident tracking and response.
 model SecurityIncident {
   id              String           @id @default(uuid())
-  incidentId      String           @unique // e.g., INC-1234567890
+  incidentId      String           // e.g., INC-1234567890
+  deletedAt       DateTime?
   type            IncidentType
   severity        IncidentSeverity
   status          IncidentStatus   @default(OPEN)
@@ -482,9 +550,13 @@ model SecurityIncident {
   actions IncidentAction[]
   notes   IncidentNote[]
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `security_incidents_incident_id_live_key` (WHERE deleted_at IS NULL) is
+  // created in the migration.
   @@index([incidentId])
   @@index([status])
   @@index([createdAt])
+  @@index([deletedAt])
 }
 
 // Completed actions for security incidents
@@ -526,8 +598,12 @@ model Webhook {
 
   deliveries WebhookDelivery[]
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `webhooks_account_id_url_live_key` (WHERE deleted_at IS NULL) is created in
+  // the migration.
   @@index([accountId])
   @@index([accountId, deletedAt])
+  @@index([accountId, url])
 }
 
 enum WebhookDeliveryStatus {
@@ -561,16 +637,21 @@ model WebhookDelivery {
 }
 
 model IPWhitelist {
-  id        String   @id @default(uuid())
-  ipAddress String   @unique
-  cidr      String?  // CIDR notation if applicable
-  reason    String?  // Why this IP was whitelisted
-  addedBy   String?  // Admin who added this entry
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id        String    @id @default(uuid())
+  ipAddress String
+  cidr      String?   // CIDR notation if applicable
+  reason    String?   // Why this IP was whitelisted
+  addedBy   String?   // Admin who added this entry
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `ip_whitelist_ip_address_live_key` (WHERE deleted_at IS NULL) is created in
+  // the migration.
   @@index([ipAddress])
   @@index([createdAt])
+  @@index([deletedAt])
 }
 
 // Tracks a SEP-0031 cross-border direct payment handed off to a receiving
@@ -578,9 +659,10 @@ model IPWhitelist {
 // anchor's DIRECT_PAYMENT_SERVER; status is refreshed by polling
 // GET /transactions/:id. See issue #955.
 model Sep31Transaction {
-  id                String   @id @default(uuid())
+  id                String    @id @default(uuid())
   anchorUrl         String
   externalId        String
+  deletedAt         DateTime?
   status            String   @default("pending_sender")
   pollCount         Int      @default(0)
   pollingActive     Boolean  @default(true)
@@ -593,12 +675,16 @@ model Sep31Transaction {
   stellarAccountId  String?
   stellarMemo       String?
   stellarMemoType   String?
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
 
-  @@unique([anchorUrl, externalId])
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `sep31_transactions_anchor_url_external_id_live_key`
+  // (WHERE deleted_at IS NULL) is created in the migration.
+  @@index([anchorUrl, externalId])
   @@index([status])
   @@index([pollingActive, nextPollAt])
+  @@index([deletedAt])
 }
 
 // Unique accounts that have received fee-bump sponsorship at least once.
@@ -656,18 +742,23 @@ model EventStore {
 // Aggregate snapshots – replaces the per-aggregate JSON files written to
 // backend/data/snapshots/ by eventStore.js.
 model EventSnapshot {
-  id             String   @id @default(uuid())
+  id             String    @id @default(uuid())
   aggregateId    String
   state          Json
   version        Int
   // Version of the replayer fold logic that produced `state`; snapshots from
   // another reducer version are ignored.
-  reducerVersion Int      @default(1)
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  reducerVersion Int       @default(1)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  deletedAt      DateTime?
 
-  @@unique([aggregateId, version])
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `event_snapshots_aggregate_id_version_live_key` (WHERE deleted_at IS NULL)
+  // is created in the migration.
+  @@index([aggregateId, version])
   @@index([aggregateId])
+  @@index([deletedAt])
 }
 
 // Long-term event archive – replaces the archive files written to
@@ -692,13 +783,18 @@ model EventArchive {
 // Read-model projections – replaces the per-projection JSON files written to
 // backend/data/projections/ by projectionManager.js.
 model EventProjection {
-  id        String   @id @default(uuid())
-  name      String   @unique
+  id        String    @id @default(uuid())
+  name      String
   data      Json
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `event_projections_name_live_key` (WHERE deleted_at IS NULL) is created in
+  // the migration.
   @@index([name])
+  @@index([deletedAt])
 }
 
 // Sync health per projection/listener, updated on every delivery (#1360).
@@ -728,9 +824,14 @@ model ProjectionDeadLetter {
   createdAt     DateTime  @default(now())
   lastAttemptAt DateTime  @default(now())
   resolvedAt    DateTime?
+  deletedAt     DateTime?
 
-  @@unique([projection, eventId])
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `projection_dead_letters_projection_event_id_live_key`
+  // (WHERE deleted_at IS NULL) is created in the migration.
+  @@index([projection, eventId])
   @@index([projection, resolvedAt, createdAt])
+  @@index([deletedAt])
 }
 
 // ─── Load Testing (#1125) ────────────────────────────────────────────────────
@@ -783,10 +884,11 @@ model PerformanceAlert {
 // Per-device fingerprint, cert-pin, and jailbreak state – replaces the
 // in-process Map (this.devices) in mobile/security.js.
 model DeviceRegistry {
-  id           String   @id @default(uuid())
-  deviceId     String   @unique
+  id           String    @id @default(uuid())
+  deviceId     String
   fingerprint  String
   certHash     String?
+  deletedAt    DateTime?
   // Server-derived only: set by a failed hardware attestation or a client
   // self-report, and cleared solely by a successful server-verified
   // attestation. Never accepted from the client as "clean" (issue #1382).
@@ -795,16 +897,21 @@ model DeviceRegistry {
   attestationPlatform String? // "android" (Play Integrity) | "ios" (App Attest)
   attestationVerdict  String? // e.g. "MEETS_STRONG_INTEGRITY", "APP_ATTEST_VERIFIED"
   attestedAt          DateTime?
-  appAttestKeyId      String?   @unique
+  appAttestKeyId      String?
   appAttestPublicKey  String?
   appAttestCounter    BigInt    @default(0)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
 
   alerts SecurityAlert[]
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique indexes
+  // `device_registry_device_id_live_key` and
+  // `device_registry_app_attest_key_id_live_key` (WHERE deleted_at IS NULL)
+  // are created in the migration.
   @@index([deviceId])
   @@index([attestationPlatform, attestedAt])
+  @@index([deletedAt])
 }
 
 // Suspicious-event log – replaces the in-process array (this.alerts) in
@@ -854,16 +961,21 @@ model ComplianceReport {
 // visible to every cluster node. Large payloads / full execution logs are
 // uploaded to the compliance S3 bucket and referenced via s3Key.
 model SecurityScanResult {
-  id        String   @id @default(uuid())
-  testId    String   @unique // e.g. PENTEST-<timestamp>
-  timestamp DateTime @default(now())
-  results   Json     // full result payload
-  summary   Json     // pass/fail/critical counts
-  s3Key     String?  // S3 object key for large payloads / execution logs
-  createdAt DateTime @default(now())
+  id        String    @id @default(uuid())
+  testId    String    // e.g. PENTEST-<timestamp>
+  timestamp DateTime  @default(now())
+  results   Json      // full result payload
+  summary   Json      // pass/fail/critical counts
+  s3Key     String?   // S3 object key for large payloads / execution logs
+  createdAt DateTime  @default(now())
+  deletedAt DateTime?
 
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `security_scan_results_test_id_live_key` (WHERE deleted_at IS NULL) is
+  // created in the migration.
   @@index([testId])
   @@index([timestamp])
+  @@index([deletedAt])
 }
 
 // ─── Multi-Sig Pending Transactions (#1287) ──────────────────────────────────
@@ -893,15 +1005,20 @@ model PendingMultiSigTx {
 }
 
 model MultiSigSignature {
-  id              String           @id @default(uuid())
+  id              String            @id @default(uuid())
   txId            String
   signerPublicKey String
   signature       String
-  createdAt       DateTime         @default(now())
+  createdAt       DateTime          @default(now())
+  deletedAt       DateTime?
   pending         PendingMultiSigTx @relation(fields: [txId], references: [txId], onDelete: Cascade)
 
-  @@unique([txId, signerPublicKey])
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `multi_sig_signatures_tx_id_signer_public_key_live_key`
+  // (WHERE deleted_at IS NULL) is created in the migration.
+  @@index([txId, signerPublicKey])
   @@index([txId])
+  @@index([deletedAt])
 }
 
 // ─── AMM Pools (#1290) ───────────────────────────────────────────────────────
@@ -926,18 +1043,23 @@ model AmmPool {
 }
 
 model AmmPosition {
-  id         String   @id @default(uuid())
+  id         String    @id @default(uuid())
   providerId String
   poolId     String
-  pool       AmmPool  @relation(fields: [poolId], references: [poolId], onDelete: Cascade)
-  shares     Decimal  @db.Decimal(38, 18)
-  depositedA Decimal  @db.Decimal(38, 18)
-  depositedB Decimal  @db.Decimal(38, 18)
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  pool       AmmPool   @relation(fields: [poolId], references: [poolId], onDelete: Cascade)
+  shares     Decimal   @db.Decimal(38, 18)
+  depositedA Decimal   @db.Decimal(38, 18)
+  depositedB Decimal   @db.Decimal(38, 18)
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  deletedAt  DateTime?
 
-  @@unique([providerId, poolId])
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `amm_positions_provider_id_pool_id_live_key` (WHERE deleted_at IS NULL) is
+  // created in the migration.
+  @@index([providerId, poolId])
   @@index([poolId])
+  @@index([deletedAt])
 }
 
 model AmmTrade {
@@ -1007,9 +1129,14 @@ model ProjectionPoisonPill {
   resolvedAt     DateTime?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
+  deletedAt      DateTime?
 
-  @@unique([projectionName, eventId])
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `projection_poison_pills_projection_name_event_id_live_key`
+  // (WHERE deleted_at IS NULL) is created in the migration.
+  @@index([projectionName, eventId])
   @@index([status])
+  @@index([deletedAt])
 }
 
 // Account recovery lifecycle (issue #1387). Previously held in process
@@ -1030,6 +1157,7 @@ model RecoveryRequest {
   id             String             @id @default(uuid())
   userId         String
   user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deletedAt      DateTime?
   method         String             // phrase | social
   status         RecoveryStatus     @default(pending)
   attempts       Int                @default(0)
@@ -1049,6 +1177,7 @@ model RecoveryRequest {
   @@index([userId, status])
   @@index([expiresAt])
   @@index([status, executeAfter])
+  @@index([deletedAt])
 }
 
 // One row per guardian contact invited to approve a social recovery (#1388).
@@ -1061,10 +1190,15 @@ model RecoveryApproval {
   tokenHash  String
   approvedAt DateTime?
   createdAt  DateTime        @default(now())
+  deletedAt  DateTime?
 
-  @@unique([requestId, contactId])
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `recovery_approvals_request_id_contact_id_live_key`
+  // (WHERE deleted_at IS NULL) is created in the migration.
+  @@index([requestId, contactId])
   @@index([requestId])
   @@index([requestId, approvedAt])
+  @@index([deletedAt])
 }
 
 // ─── Soroban Contract Event Indexing (#1737) ─────────────────────────────────
@@ -1073,7 +1207,7 @@ model RecoveryApproval {
 // The composite unique constraint on (ledger, txHash, eventIndex) makes
 // ingestion idempotent so replays after a restart never duplicate rows.
 model SorobanContractEvent {
-  id             String   @id @default(uuid())
+  id             String    @id @default(uuid())
   contractId     String
   ledger         Int
   txHash         String
@@ -1083,12 +1217,17 @@ model SorobanContractEvent {
   decodedPayload Json?
   rawXdr         String
   ledgerClosedAt DateTime?
-  createdAt      DateTime @default(now())
+  createdAt      DateTime  @default(now())
+  deletedAt      DateTime?
 
-  @@unique([ledger, txHash, eventIndex])
+  // Soft-delete-aware uniqueness (issue #1863): partial unique index
+  // `soroban_contract_events_ledger_tx_hash_event_index_live_key`
+  // (WHERE deleted_at IS NULL) is created in the migration.
+  @@index([ledger, txHash, eventIndex])
   @@index([contractId, ledger])
   @@index([ledger])
   @@index([ledgerClosedAt])
+  @@index([deletedAt])
 }
 
 // Restart checkpoint for the Soroban event indexer. Updated in the same
