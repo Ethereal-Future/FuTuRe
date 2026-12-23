@@ -16,6 +16,58 @@ const WINDOW_MS = THRESHOLDS.WINDOW_MS;
 // AML risk score above which a transaction is automatically paused for compliance review.
 const HIGH_RISK_PAUSE_THRESHOLD = 80;
 
+function evaluationTimeMs(tx, now = Date.now()) {
+  const ts = tx?.createdAt ?? tx?.timestamp ?? null;
+  if (ts instanceof Date) {
+    const ms = ts.getTime();
+    return Number.isFinite(ms) ? ms : now;
+  }
+  if (ts != null) {
+    const ms = new Date(ts).getTime();
+    if (Number.isFinite(ms)) return ms;
+  }
+  return now;
+}
+
+function rollingWindow(tx, windowMs = WINDOW_MS, now = Date.now()) {
+  const endMs = evaluationTimeMs(tx, now);
+  return {
+    windowStart: new Date(endMs - windowMs).toISOString(),
+    windowEnd: new Date(endMs).toISOString(),
+    windowMs,
+  };
+}
+
+function txAmountValue(tx) {
+  const n = Number(tx?.amount);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function inRollingWindow(candidate, startMs, endMs, senderId) {
+  const tsRaw = candidate?.createdAt ?? candidate?.timestamp ?? null;
+  const ts = tsRaw instanceof Date ? tsRaw.getTime() : new Date(tsRaw).getTime();
+  if (!Number.isFinite(ts)) return false;
+  if (senderId && candidate?.senderId !== senderId) return false;
+  return ts >= startMs && ts <= endMs;
+}
+
+function velocityWindowStats(tx, history = [], windowMs = WINDOW_MS, now = Date.now()) {
+  const endMs = evaluationTimeMs(tx, now);
+  const startMs = endMs - windowMs;
+  const prior = (Array.isArray(history) ? history : []).filter((h) => inRollingWindow(h, startMs, endMs, tx?.senderId));
+  const priorSum = prior.reduce((sum, h) => sum + txAmountValue(h), 0);
+  const current = txAmountValue(tx);
+  return {
+    windowStart: new Date(startMs).toISOString(),
+    windowEnd: new Date(endMs).toISOString(),
+    windowMs,
+    count: prior.length + 1,
+    totalAmount: priorSum + current,
+    priorCount: prior.length,
+    priorAmount: priorSum,
+  };
+}
+
 // Durable Dead Letter Queue for AML alerts that fail to persist to the database.
 // BSA/AML regulations require complete, durable retention of all monitoring alerts.
 const ALERT_DLQ_KEY = 'compliance:dlq:alerts';
@@ -45,9 +97,25 @@ class AMLMonitor {
 
     // Only check pre-submission rules
     for (const rule of PRE_SUBMISSION_RULES) {
-      const triggered = await rule.check(tx, history);
+      let triggered;
+      let extra = {};
+      if (rule.id === 'VELOCITY') {
+        const stats = velocityWindowStats(tx, history, WINDOW_MS);
+        extra = {
+          windowStart: stats.windowStart,
+          windowEnd: stats.windowEnd,
+          windowTotalAmount: stats.totalAmount,
+          windowTransactionCount: stats.count,
+        };
+        triggered = stats.totalAmount > THRESHOLDS.VELOCITY_LIMIT;
+      } else {
+        triggered = await rule.check(tx, history);
+        if (rule.id === 'STRUCTURING' || rule.id === 'RAPID_SUCCESSION') {
+          extra = rollingWindow(tx, WINDOW_MS);
+        }
+      }
       if (triggered) {
-        alerts.push({ ruleId: rule.id, description: rule.description, severity: rule.severity });
+        alerts.push({ ruleId: rule.id, description: rule.description, severity: rule.severity, ...extra });
       }
     }
 
@@ -193,9 +261,25 @@ class AMLMonitor {
     const alerts = [];
 
     for (const rule of ALL_RULES) {
-      const triggered = await rule.check(tx, history);
+      let triggered;
+      let extra = {};
+      if (rule.id === 'VELOCITY') {
+        const stats = velocityWindowStats(tx, history, WINDOW_MS);
+        extra = {
+          windowStart: stats.windowStart,
+          windowEnd: stats.windowEnd,
+          windowTotalAmount: stats.totalAmount,
+          windowTransactionCount: stats.count,
+        };
+        triggered = stats.totalAmount > THRESHOLDS.VELOCITY_LIMIT;
+      } else {
+        triggered = await rule.check(tx, history);
+        if (rule.id === 'STRUCTURING' || rule.id === 'RAPID_SUCCESSION') {
+          extra = rollingWindow(tx, WINDOW_MS);
+        }
+      }
       if (triggered) {
-        alerts.push({ ruleId: rule.id, description: rule.description, severity: rule.severity });
+        alerts.push({ ruleId: rule.id, description: rule.description, severity: rule.severity, ...extra });
       }
     }
 
