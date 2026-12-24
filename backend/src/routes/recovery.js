@@ -10,6 +10,7 @@ import {
   markPhraseUsed, hasRecoveryPhrase, stageNewCredentials,
   consumePendingCredentials, logRecoveryInitiated, logRecoveryAttempt,
   logRecoveryCompleted, logRecoveryCancelled, logRecoveryLocked, RecoveryAuthError,
+  RecoveryExpiredError,
 } from '../recovery/index.js';
 
 const STELLAR_PUBLIC_KEY = /^G[A-Z2-7]{55}$/;
@@ -413,7 +414,7 @@ router.post(
 router.post(
   ['/:requestId/approve', '/:requestId/social-approve'],
   param('requestId').isUUID(),
-  body('approvalToken').isString().trim().isLength({ min: 64, max: 64 }).isHexadecimal(),
+  body('approvalToken').optional().isString().trim(),
   validate,
   async (req, res) => {
     try {
@@ -424,13 +425,15 @@ router.post(
       const confirmedCount = getConfirmedContactCount(request.userId);
       const threshold = Math.ceil(confirmedCount / 2) || 1; // majority
 
-      let updated = await addApproval(
+      const updated = await addApproval(
         req.params.requestId,
+        req.body.contactId,
         req.body.approvalToken,
       );
 
-      if (updated.approvals.length >= threshold) {
-        updated = await recordAttempt(req.params.requestId, true);
+      // addApproval transitions to 'approved' once majority is met, so the
+      // separate recordAttempt call is no longer needed here.
+      if (updated.status === 'approved') {
         await logRecoveryAttempt(request.userId, req.params.requestId, true, ip(req));
       }
 
@@ -441,6 +444,7 @@ router.post(
       });
     } catch (err) {
       if (err instanceof RecoveryAuthError) return res.status(401).json({ error: err.message });
+      if (err instanceof RecoveryExpiredError) return res.status(410).json({ error: err.message });
       res.status(400).json({ error: err.message });
     }
   }

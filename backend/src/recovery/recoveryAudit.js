@@ -9,6 +9,7 @@ const SECURITY_TEAM_EMAIL = process.env.SECURITY_TEAM_EMAIL || 'security@futurer
 const TAKEOVER_RISK_EVENTS = new Set([
   'COMPLETED',   // account fully recovered — could be illegitimate
   'LOCKED',      // too many bad attempts — active brute-force indicator
+  'EXPIRED',     // request expired while approvals were accumulating — possible timing attack
 ]);
 
 // ── Internal helpers ─────────────────────────────────────────────────────────
@@ -102,4 +103,8 @@ export async function logRecoveryCancelled(userId, requestId, ipAddress) {
 
 export async function logRecoveryLocked(userId, requestId, ipAddress) {
   return logRecoveryEvent('LOCKED', userId, { requestId }, ipAddress);
+}
+
+export async function logRecoveryExpired(userId, requestId, ipAddress) {
+  return logRecoveryEvent('EXPIRED', userId, { requestId }, ipAddress);
 }

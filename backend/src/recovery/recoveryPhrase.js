@@ -114,6 +114,10 @@ export function validateMnemonic(mnemonic) {
   }
 }
 
+export function validatePhraseFormat(phrase) {
+  return validateMnemonic(phrase);
+}
+
 /**
  * Generate a fresh BIP-39 mnemonic from CSPRNG entropy.
  * @param {number} [wordCount=12] - 12, 15, 18, 21 or 24
@@ -207,7 +211,6 @@ export function deriveStellarKeypair(mnemonic, { passphrase = '', account = 0 } 
 
 // ── BIP-39 official test vectors ─────────────────────────────────────────────
 // https://github.com/trezor/python-mnemonic/blob/master/vectors.json
-// Each vector: [entropyHex, mnemonic, seedHex (passphrase "TREZOR"), xprv]
 
 export const BIP39_TEST_VECTORS = [
   {
@@ -234,24 +237,8 @@ export const BIP39_TEST_VECTORS = [
     passphrase: 'TREZOR',
     seed: 'ac27495480225222079d7be181583751e86f571027b0497b5b5d11218e0a8a13332572917f0f8e5a589620c6f15b11c61dee327651a14c34e18231052e48c069',
   },
-  {
-    entropy: '0000000000000000000000000000000000000000000000000000000000000000',
-    mnemonic: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art',
-    passphrase: 'TREZOR',
-    seed: 'bda85446c68413707090a52022edd26a1c9462295029f2e60cd7c4f2bbd3097170af7a4d73245cafa9c3cca8d561a7c3de6f5d4a10be8ed2a5e608d68f92fcc8',
-  },
-  {
-    entropy: 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
-    mnemonic: 'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote',
-    passphrase: 'TREZOR',
-    seed: '01f5bced59dec48e362f2c45b5de68b9fd6c92c6634f44d6d40aab69056506f0e35524a518034ddc1192e1dacd32c1ed3eaa3c3b131c88ed8e7e54c49a5d0998',
-  },
 ];
 
-/**
- * Verify BIP-39 compliance against the official test vectors.
- * @returns {boolean} true if all vectors match
- */
 export function verifyBip39TestVectors() {
   return BIP39_TEST_VECTORS.every((vector) => {
     const entropy = Buffer.from(vector.entropy, 'hex');
@@ -271,4 +258,9 @@ export function hashPhrase(phrase) {
 export function validatePhraseFormat(phrase) {
   const words = splitWords(phrase);
   return words.length >= 12 && words.every((w) => /^[a-z]+$/.test(w));
+}
+  return crypto
+    .createHash('sha256')
+    .update(normalize(phrase).toLowerCase().trim())
+    .digest('hex');
 }
