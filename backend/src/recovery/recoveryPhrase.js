@@ -19,8 +19,22 @@ function normalize(str) {
   return (str || '').normalize('NFKD');
 }
 
+// Canonical form used for wordlist lookup and phrase hashing: NFKD-decompose,
+// drop combining marks, lowercase, and collapse whitespace. NFC and NFD input
+// therefore map to the same phrase (issue #1873).
+function canonicalizePhrase(str) {
+  return normalize(str)
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .join(' ');
+}
+
 function splitWords(mnemonic) {
-  return normalize(mnemonic).trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const canonical = canonicalizePhrase(mnemonic);
+  return canonical ? canonical.split(' ') : [];
 }
 
 function bytesToBits(bytes) {
@@ -34,6 +48,10 @@ function checksumBits(entropy) {
 
 /**
  * Encode 128–256 bits of entropy as a BIP-39 mnemonic (English wordlist).
+ *
+ * Generation emits canonical ASCII words, and verification applies the same
+ * canonical normalization (issue #1873).
+ *
  * @param {Buffer} entropy - 16, 20, 24, 28 or 32 bytes
  * @returns {string}
  */
@@ -57,6 +75,10 @@ export function entropyToMnemonic(entropy) {
 /**
  * Decode a mnemonic back to its entropy, verifying wordlist membership and
  * the embedded SHA-256 checksum.
+ *
+ * Verification uses the same canonical normalization as generation: NFKD,
+ * combining marks removed, lowercased, whitespace collapsed (issue #1873).
+ *
  * @param {string} mnemonic
  * @returns {Buffer}
  */
@@ -230,6 +252,13 @@ export function verifyBip39TestVectors() {
 // ── Storage helpers ──────────────────────────────────────────────────────────
 
 export function hashPhrase(phrase) {
+  return crypto.createHash('sha256').update(canonicalizePhrase(phrase)).digest('hex');
+}
+
+export function validatePhraseFormat(phrase) {
+  const words = splitWords(phrase);
+  return words.length >= 12 && words.every((w) => /^[a-z]+$/.test(w));
+}
   return crypto
     .createHash('sha256')
     .update(normalize(phrase).toLowerCase().trim())

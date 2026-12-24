@@ -84,6 +84,45 @@ describe('NotificationEngine', () => {
     expect(perf.avgLatencyMs).toBeGreaterThanOrEqual(0);
   });
 
+  it('evaluates quiet hours in the user timezone and falls back to UTC', () => {
+    engine.registerUserProfile('u2', { timezone: 'America/New_York' });
+    engine.setCompliance('u2', { quietHours: { start: 22, end: 7 } });
+
+    // 02:30 UTC = 21:30 EST (not quiet), 03:30 UTC = 22:30 EST (quiet).
+    expect(
+      engine.checkCompliance('u2', { urgency: 'normal' }, new Date('2026-01-15T02:30:00.000Z')).allowed,
+    ).toBe(true);
+    expect(
+      engine.checkCompliance('u2', { urgency: 'normal' }, new Date('2026-01-15T03:30:00.000Z')),
+    ).toEqual({ allowed: false, reason: 'quiet_hours' });
+
+    // Unknown timezone falls back to UTC.
+    engine.setCompliance('u3', { timezone: 'Mars/Olympus', quietHours: { start: 22, end: 7 } });
+    expect(
+      engine.checkCompliance('u3', { urgency: 'normal' }, new Date('2026-01-15T23:30:00.000Z')),
+    ).toEqual({ allowed: false, reason: 'quiet_hours' });
+  });
+
+  it('handles DST transitions without an hour gap or overlap', () => {
+    engine.registerUserProfile('u4', {
+      timezone: 'America/New_York',
+      quietHours: { start: 22, end: 7 },
+    });
+    engine.setCompliance('u4', { quietHours: { start: 22, end: 7 } });
+
+    // Spring forward on 2026-03-08: 06:59Z is 01:59 EST and 07:00Z is 03:00 EDT.
+    expect(
+      engine.checkCompliance('u4', { urgency: 'normal' }, new Date('2026-03-08T06:59:00.000Z')),
+    ).toEqual({ allowed: false, reason: 'quiet_hours' });
+    expect(
+      engine.checkCompliance('u4', { urgency: 'normal' }, new Date('2026-03-08T07:00:00.000Z')),
+    ).toEqual({ allowed: false, reason: 'quiet_hours' });
+    // 07:00 EDT = 11:00Z, after quiet hours.
+    expect(
+      engine.checkCompliance('u4', { urgency: 'normal' }, new Date('2026-03-08T11:00:00.000Z')).allowed,
+    ).toBe(true);
+  });
+
   it('deduplicates rapid repeated notifications', async () => {
     const payload = {
       templateId: 'promo',

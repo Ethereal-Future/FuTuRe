@@ -17,6 +17,27 @@ async function loadPrisma() {
   return prisma;
 }
 
+/**
+ * Resolve the user's local hour (0-23) for an IANA timezone. Intl uses the
+ * zone's DST rules, so the local clock is correct across transitions. Unknown
+ * or missing zones fall back to UTC (issue #1870).
+ */
+function getLocalHour(timezone, now = new Date()) {
+  const tz = typeof timezone === 'string' && timezone.trim() !== '' ? timezone : 'UTC';
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hour: 'numeric',
+      hourCycle: 'h23',
+    }).formatToParts(now);
+    const hour = Number(parts.find((part) => part.type === 'hour')?.value);
+    if (Number.isInteger(hour)) return hour % 24;
+  } catch {
+    // Invalid timezone name: fall back to UTC.
+  }
+  return now.getUTCHours();
+}
+
 function chunk(items, size) {
   const chunks = [];
   for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size));
@@ -94,6 +115,7 @@ class NotificationEngine {
 
   registerUserProfile(userId, profile = {}) {
     this.userProfiles.set(userId, {
+      timezone: profile.timezone ?? null,
       timezoneOffsetMinutes: profile.timezoneOffsetMinutes ?? 0,
       preferredChannels: profile.preferredChannels ?? ['push', 'in_app'],
       engagementByHour: profile.engagementByHour ?? {},
@@ -105,6 +127,7 @@ class NotificationEngine {
     this.userConsent.set(userId, {
       marketingOptIn: compliance.marketingOptIn ?? true,
       unsubscribed: compliance.unsubscribed ?? false,
+      timezone: compliance.timezone ?? null,
       quietHours: compliance.quietHours ?? { start: 22, end: 7 },
       allowedRegions: compliance.allowedRegions ?? [],
     });
@@ -179,11 +202,16 @@ class NotificationEngine {
       return { allowed: false, reason: 'marketing_opt_out' };
     }
 
-    const hour = now.getUTCHours();
+    const profile = this.userProfiles.get(userId) ?? {};
+    const timezone = rules.timezone ?? profile.timezone ?? 'UTC';
+    const hour = getLocalHour(timezone, now);
     const quiet = rules.quietHours ?? { start: 22, end: 7 };
-    const inQuietHours = quiet.start > quiet.end
-      ? hour >= quiet.start || hour < quiet.end
-      : hour >= quiet.start && hour < quiet.end;
+    let inQuietHours = false;
+    if (quiet.start !== quiet.end) {
+      inQuietHours = quiet.start > quiet.end
+        ? hour >= quiet.start || hour < quiet.end
+        : hour >= quiet.start && hour < quiet.end;
+    }
 
     if (inQuietHours && payload.urgency !== 'critical') {
       return { allowed: false, reason: 'quiet_hours' };
