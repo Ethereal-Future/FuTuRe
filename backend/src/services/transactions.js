@@ -5,6 +5,7 @@
 
 import * as StellarSDK from '@stellar/stellar-sdk';
 import { MultiLevelCache } from '../cache/multi-level.js';
+import { invalidateBalanceCache } from '../cache/balanceCache.js';
 import { eventMonitor } from '../eventSourcing/index.js';
 import logger, { withContext } from '../config/logger.js';
 import { getConfig } from '../config/env.js';
@@ -439,6 +440,12 @@ class TransactionService {
 
     const server = this.getHorizonServer();
     const result = await server.submitTransaction(tx);
+
+    // Invalidate the submitting account's cached balances after a successful
+    // submission so the next balance read is live.
+    if (tx?.source_account) {
+      await invalidateBalanceCache(tx.source_account);
+    }
 
     await eventMonitor.publishEvent(tx.source_account, {
       type: 'TransactionSubmitted',

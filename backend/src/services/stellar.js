@@ -810,9 +810,12 @@ export async function sendPayment(
     correlationId: txCorrelationId,
   });
 
+  // Include the paid asset so only the affected asset (and the aggregate
+  // all-assets entry) is invalidated after successful payment submission.
+  const paidAsset = assetCode === 'XLM' ? 'XLM' : `${assetCode}:${getIssuer(assetCode) ?? ''}`;
   await Promise.all([
-    invalidateBalanceCache(sourcePublicKey),
-    invalidateBalanceCache(destination),
+    invalidateBalanceCache(sourcePublicKey, { asset: paidAsset }),
+    invalidateBalanceCache(destination, { asset: paidAsset }),
   ]);
 
   try {
