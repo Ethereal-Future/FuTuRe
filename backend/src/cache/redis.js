@@ -71,6 +71,9 @@ export class RedisBackend {
   constructor(url) {
     const resolved = resolveRedisConfig(url);
     this.tlsEnabled = Boolean(resolved?.tlsEnabled);
+    this.resolved = resolved;
+    this.subscriber = null;
+    this.subscriptionHandlers = new Map();
     if (!Redis || !resolved) {
       this.client = null;
       return;
@@ -102,6 +105,11 @@ export class RedisBackend {
   async disconnect() {
     if (!this.client) return;
     try { await this.client.quit(); } catch { /* fall through */ }
+    if (this.subscriber) {
+      try { await this.subscriber.quit(); } catch { /* fall through */ }
+      this.subscriber = null;
+      this.subscriptionHandlers.clear();
+    }
   }
 
   async get(key) {
@@ -116,12 +124,49 @@ export class RedisBackend {
     if (!this.client) return;
     try {
       const raw = JSON.stringify(value);
-      if (ttlSeconds) {
-        await this.client.set(key, raw, 'EX', ttlSeconds);
+      const ttl = Number(ttlSeconds);
+      const normalizedTTL = Number.isFinite(ttl) && ttl >= 1000
+        ? Math.max(1, Math.ceil(ttl / 1000))
+        : Math.max(0, Math.ceil(ttl));
+      if (normalizedTTL > 0) {
+        await this.client.set(key, raw, 'EX', normalizedTTL);
       } else {
         await this.client.set(key, raw);
       }
     } catch { /* fall through */ }
+  }
+
+  async publish(channel, message) {
+    if (!this.client) return 0;
+    try {
+      return await this.client.publish(channel, message);
+    } catch {
+      return 0;
+    }
+  }
+
+  async subscribe(channel, handler) {
+    if (!Redis || !this.resolved || typeof handler !== 'function') return;
+    try {
+      if (!this.subscriber) {
+        this.subscriber = this.resolved.url
+          ? new Redis(this.resolved.url, this.resolved.options)
+          : new Redis(this.resolved.options);
+        this.subscriber.on('error', () => {});
+        this.subscriber.on('message', (subChannel, message) => {
+          const handlers = this.subscriptionHandlers.get(subChannel) || [];
+          handlers.forEach((callback) => callback(subChannel, message));
+        });
+        await this.subscriber.connect();
+      }
+      const handlers = this.subscriptionHandlers.get(channel) || [];
+      handlers.push(handler);
+      this.subscriptionHandlers.set(channel, handlers);
+      await this.subscriber.subscribe(channel);
+    } catch {
+      this.subscriber = null;
+      this.subscriptionHandlers.delete(channel);
+    }
   }
 
   /**
