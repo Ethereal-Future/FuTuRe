@@ -350,4 +350,85 @@ router.post('/poison-pills/:id/retry', requireAdmin, async (req, res) => {
   }
 });
 
+/**
+ * @swagger
+ * /api/events/poison-pills/rebuild:
+ *   post:
+ *     summary: Replay quarantined projection events from their checkpoints (admin)
+ *     tags: [Events]
+ *     requestBody:
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               projection:
+ *                 type: string
+ *                 description: Restrict the rebuild to one projection
+ *               dryRun:
+ *                 type: boolean
+ *                 description: Report affected projections without writing
+ *               batchSize:
+ *                 type: integer
+ *                 default: 100
+ *                 maximum: 1000
+ *     responses:
+ *       200:
+ *         description: Rebuild result (or dry-run report)
+ */
+router.post('/poison-pills/rebuild', requireAdmin, async (req, res) => {
+  try {
+    const dryRun = req.body?.dryRun === true || req.query.dryRun === 'true';
+    const result = await projectionManager.rebuildFromCheckpoint({
+      name: req.body?.projection ?? req.query.projection ?? null,
+      dryRun,
+      batchSize: req.body?.batchSize ?? req.query.batchSize,
+    });
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * @swagger
+ * /api/events/projections/{name}/rebuild:
+ *   post:
+ *     summary: Replay a projection's quarantined events from its checkpoint (admin)
+ *     tags: [Events]
+ *     parameters:
+ *       - in: path
+ *         name: name
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               dryRun:
+ *                 type: boolean
+ *               batchSize:
+ *                 type: integer
+ *                 default: 100
+ *                 maximum: 1000
+ *     responses:
+ *       200:
+ *         description: Rebuild result (or dry-run report)
+ */
+router.post('/projections/:name/rebuild', requireAdmin, async (req, res) => {
+  try {
+    const dryRun = req.body?.dryRun === true || req.query.dryRun === 'true';
+    const result = await projectionManager.rebuildFromCheckpoint(req.params.name, {
+      dryRun,
+      batchSize: req.body?.batchSize ?? req.query.batchSize,
+    });
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 export default router;
