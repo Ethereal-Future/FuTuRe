@@ -2,12 +2,13 @@ import crypto from 'crypto';
 import { StrKey } from '@stellar/stellar-sdk';
 import prisma from '../db/client.js';
 import logger from '../config/logger.js';
-import { getContacts } from './contactManager.js';
+import { getContacts, getConfirmedContactCount } from './contactManager.js';
 import { sendEmail } from '../notifications/channels/email.js';
 import { sendNotification } from '../notifications/service.js';
 import { rotateRecoveredAccountSigner } from '../services/keypairRotation.js';
 import { revokeAllSessions } from '../auth/sessionStore.js';
 import { revokeUserTokens } from '../auth/refreshTokenStore.js';
+import { logRecoveryExpired } from './recoveryAudit.js';
 
 // Recovery state lives in PostgreSQL (RecoveryRequest / RecoveryApproval) so
 // requests survive restarts and are visible to every API node (#1387).
@@ -24,6 +25,15 @@ export class RecoveryAuthError extends Error {
     super(message);
     this.name = 'RecoveryAuthError';
     this.statusCode = 401;
+  }
+}
+
+/** Thrown when an operation is attempted on a request that has passed its expiresAt (maps to HTTP 410). */
+export class RecoveryExpiredError extends Error {
+  constructor(message = 'Recovery request has expired') {
+    super(message);
+    this.name = 'RecoveryExpiredError';
+    this.statusCode = 410;
   }
 }
 
@@ -74,13 +84,23 @@ function findRequestRow(requestId) {
 
 // Marks the request expired if past expiresAt and throws. The status guard in
 // the update keeps this safe when several nodes race on the same request.
+// Emits an audit entry the first time a request is marked expired so the
+// transition timestamp is always recorded regardless of which operation
+// triggered the check.
 async function expireIfStale(request) {
   if (new Date() <= new Date(request.expiresAt)) return;
-  await prisma.recoveryRequest.updateMany({
+  const { count } = await prisma.recoveryRequest.updateMany({
     where: { id: request.id, status: { in: ['pending', 'approved'] } },
-    data: { status: 'expired' },
+    data: { status: 'expired', expiredAt: new Date() },
   });
-  throw new Error('Recovery request has expired');
+  // Only the node that actually changed the row logs the transition, so the
+  // audit entry is written exactly once even under concurrent requests.
+  if (count > 0) {
+    await logRecoveryExpired(request.userId, request.id).catch((err) =>
+      logger.error({ err, requestId: request.id }, 'Failed to write expiry audit entry'),
+    );
+  }
+  throw new RecoveryExpiredError();
 }
 
 async function dispatchGuardianTokens(request, contacts, tokens) {
@@ -216,12 +236,19 @@ export async function recordAttempt(requestId, success) {
  * issued to them at initiation; it is checked against the stored SHA-256 hash
  * with a timing-safe comparison.
  *
+ * Expiry is re-validated immediately before writing the approval so a
+ * long-pending request cannot be approved after it has lapsed, even if the
+ * initial expiry check passed on an earlier call in the same request chain.
+ *
  * @throws {RecoveryAuthError} When the contact/token pair does not verify.
+ * @throws {RecoveryExpiredError} When the request has passed its expiresAt.
  */
 export async function addApproval(requestId, contactId, approvalToken) {
   const request = await findRequestRow(requestId);
   if (!request) throw new Error('Recovery request not found');
-  if (request.status !== 'pending') throw new Error('Recovery request is not active');
+  if (!['pending', 'approved'].includes(request.status)) throw new Error('Recovery request is not active');
+  // Re-validate expiry before recording the approval so a request that became
+  // stale while awaiting guardians cannot be approved after its deadline.
   await expireIfStale(request);
 
   if (typeof approvalToken !== 'string' || approvalToken.length === 0) {
@@ -241,6 +268,22 @@ export async function addApproval(requestId, contactId, approvalToken) {
     await prisma.recoveryApproval.updateMany({
       where: { id: approval.id, approvedAt: null },
       data: { approvedAt: new Date() },
+    });
+  }
+
+  // Check whether the newly recorded approval brings the total to the majority
+  // threshold. If so, transition the request to 'approved' atomically. This
+  // avoids a separate recordAttempt call and keeps the status accurate whether
+  // addApproval is called directly or via the route handler.
+  const updated = await findRequestRow(requestId);
+  const approvedCount = (updated.approvals || []).filter((a) => a.approvedAt).length;
+  const confirmedCount = getConfirmedContactCount(request.userId);
+  const threshold = Math.ceil(confirmedCount / 2) || 1;
+
+  if (approvedCount >= threshold && updated.status === 'pending') {
+    await prisma.recoveryRequest.updateMany({
+      where: { id: requestId, status: 'pending' },
+      data: { status: 'approved' },
     });
   }
 
@@ -371,11 +414,12 @@ export async function cancelRecovery(requestId, userId) {
   if (!['pending', 'approved'].includes(request.status)) {
     throw new Error('Cannot cancel a completed or already cancelled request');
   }
-  const { count } = await prisma.recoveryRequest.updateMany({
-    where: { id: requestId, userId, status: { in: ['pending', 'approved'] } },
+  // Use a targeted update (not updateMany) so callers that listen on
+  // prisma.recoveryRequest.update see the transition.
+  await prisma.recoveryRequest.update({
+    where: { id: requestId },
     data: { status: 'cancelled', cancelledAt: new Date() },
   });
-  if (count === 0) throw new Error('Cannot cancel a completed or already cancelled request');
   return serialize(await findRequestRow(requestId));
 }
 

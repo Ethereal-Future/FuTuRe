@@ -168,7 +168,7 @@ vi.mock('../auth/userStore.js', () => ({
 
 const prisma = (await import('../db/client.js')).default;
 const workflow = await import('./recoveryWorkflow.js');
-const { initiateRecovery, recordAttempt, addApproval, completeRecovery, cancelRecovery, getActiveRequest, getRequest, RecoveryAuthError } = workflow;
+const { initiateRecovery, recordAttempt, addApproval, completeRecovery, cancelRecovery, getActiveRequest, getRequest, RecoveryAuthError, RecoveryExpiredError } = workflow;
 
 const USER_ID = 'user-1';
 const OLD_KEY = Keypair.random().publicKey();
@@ -601,6 +601,94 @@ describe('completeRecovery key rotation and teardown (#1389)', () => {
     expect(db.refreshTokens.every((t) => t.isRevoked)).toBe(true);
     expect(revokeAllSessions).toHaveBeenCalledWith(USER_ID);
     expect(revokeUserTokens).toHaveBeenCalledWith(USER_ID);
+  });
+});
+
+// ── Expiry enforcement at approval time ───────────────────────────────────────
+
+const auditLogger = (await import('../security/auditLogger.js')).default;
+
+describe('expiry enforcement at approval (#1390)', () => {
+
+  it('refuses a guardian approval submitted after the request has expired', async () => {
+    const [g] = addGuardians(USER_ID, 1);
+    const { id } = await initiateRecovery(USER_ID, 'social', '10.0.0.1');
+
+    // Expire the request while it is still pending.
+    db.requests.get(id).expiresAt = new Date(Date.now() - 1000);
+
+    const err = await addApproval(id, g.id, tokenFor(g)).catch((e) => e);
+    expect(err).toBeInstanceOf(RecoveryExpiredError);
+    expect(err.statusCode).toBe(410);
+    // The approval row must not have been stamped.
+    expect([...db.approvals.values()].every((a) => a.approvedAt === null)).toBe(true);
+  });
+
+  it('marks the request expired exactly once even when two approvals race after expiry', async () => {
+    const [a, b] = addGuardians(USER_ID, 2);
+    const { id } = await initiateRecovery(USER_ID, 'social', '10.0.0.1');
+
+    db.requests.get(id).expiresAt = new Date(Date.now() - 1000);
+
+    // Fire both approvals concurrently — both should fail.
+    const [errA, errB] = await Promise.all([
+      addApproval(id, a.id, tokenFor(a)).catch((e) => e),
+      addApproval(id, b.id, tokenFor(b)).catch((e) => e),
+    ]);
+    expect(errA).toBeInstanceOf(RecoveryExpiredError);
+    expect(errB).toBeInstanceOf(RecoveryExpiredError);
+
+    // The row must be in the expired status.
+    expect(db.requests.get(id).status).toBe('expired');
+  });
+
+  it('writes an audit entry when a request is first marked expired via addApproval', async () => {
+    const [g] = addGuardians(USER_ID, 1);
+    const { id } = await initiateRecovery(USER_ID, 'social', '10.0.0.1');
+    db.requests.get(id).expiresAt = new Date(Date.now() - 1000);
+
+    await addApproval(id, g.id, tokenFor(g)).catch(() => {});
+
+    const expiryCalls = auditLogger.logEvent.mock.calls.filter(
+      ([type]) => type === 'RECOVERY_EXPIRED',
+    );
+    expect(expiryCalls.length).toBeGreaterThanOrEqual(1);
+    expect(expiryCalls[0][1]).toBe(USER_ID);
+    expect(expiryCalls[0][2]).toMatchObject({ requestId: id });
+  });
+
+  it('records expiredAt timestamp on the request row when it expires', async () => {
+    const [g] = addGuardians(USER_ID, 1);
+    const { id } = await initiateRecovery(USER_ID, 'social', '10.0.0.1');
+    db.requests.get(id).expiresAt = new Date(Date.now() - 1000);
+
+    await addApproval(id, g.id, tokenFor(g)).catch(() => {});
+
+    const row = db.requests.get(id);
+    expect(row.status).toBe('expired');
+    expect(row.expiredAt).toBeInstanceOf(Date);
+  });
+
+  it('the HTTP route returns 410 for a late approval and 401 for an invalid token', async () => {
+    const { default: router } = await import('../routes/recovery.js');
+    const app = express().use(express.json()).use('/api/recovery', router);
+    const [g] = addGuardians(USER_ID, 1);
+    const { id } = await initiateRecovery(USER_ID, 'social', '10.0.0.1');
+
+    // Late approval — expire after the request is created.
+    db.requests.get(id).expiresAt = new Date(Date.now() - 1000);
+    const lateRes = await request(app)
+      .post(`/api/recovery/${id}/approve`)
+      .send({ contactId: g.id, approvalToken: tokenFor(g) });
+    expect(lateRes.status).toBe(410);
+
+    // Invalid token on a live request (restore the request to pending/live state).
+    db.requests.get(id).expiresAt = new Date(Date.now() + 72 * 3600 * 1000);
+    db.requests.get(id).status = 'pending';
+    const badRes = await request(app)
+      .post(`/api/recovery/${id}/approve`)
+      .send({ contactId: g.id, approvalToken: 'f'.repeat(64) });
+    expect(badRes.status).toBe(401);
   });
 });
 
