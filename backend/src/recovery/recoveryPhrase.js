@@ -114,10 +114,6 @@ export function validateMnemonic(mnemonic) {
   }
 }
 
-export function validatePhraseFormat(phrase) {
-  return validateMnemonic(phrase);
-}
-
 /**
  * Generate a fresh BIP-39 mnemonic from CSPRNG entropy.
  * @param {number} [wordCount=12] - 12, 15, 18, 21 or 24
@@ -251,16 +247,23 @@ export function verifyBip39TestVectors() {
 
 // ── Storage helpers ──────────────────────────────────────────────────────────
 
-export function hashPhrase(phrase) {
-  return crypto.createHash('sha256').update(canonicalizePhrase(phrase)).digest('hex');
+const RECOVERY_HASH_LENGTH = 32;
+const RECOVERY_SCRYPT_OPTIONS = { N: 16_384, r: 8, p: 1, maxmem: 32 * 1024 * 1024 };
+
+/** Hash a canonical recovery phrase with a caller-provided salt. */
+export function hashPhrase(phrase, salt = Buffer.alloc(16)) {
+  return crypto
+    .scryptSync(canonicalizePhrase(phrase), salt, RECOVERY_HASH_LENGTH, RECOVERY_SCRYPT_OPTIONS)
+    .toString('hex');
+}
+
+/** Create the salted representation persisted for one user. */
+export function createPhraseHash(phrase) {
+  const salt = crypto.randomBytes(16);
+  return { salt: salt.toString('hex'), hash: hashPhrase(phrase, salt) };
 }
 
 export function validatePhraseFormat(phrase) {
   const words = splitWords(phrase);
   return words.length >= 12 && words.every((w) => /^[a-z]+$/.test(w));
-}
-  return crypto
-    .createHash('sha256')
-    .update(normalize(phrase).toLowerCase().trim())
-    .digest('hex');
 }

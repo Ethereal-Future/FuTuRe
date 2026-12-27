@@ -1,6 +1,16 @@
+import crypto from 'crypto';
+import {
+  hashPhrase,
+  createPhraseHash,
+  generateRecoveryPhrase,
+  validatePhraseFormat,
+} from './recoveryPhrase.js';
+import { hashPassword } from '../auth/password.js';
+import logger from '../config/logger.js';
+
 // In-memory recovery phrase store (replace with DB in production)
 // Stores hashed phrases only — never plaintext
-const userPhrases = new Map(); // userId -> { phraseHash, createdAt, usedAt }
+const userPhrases = new Map(); // userId -> { phraseHash, phraseSalt, createdAt, usedAt }
 
 // In-memory recovery data store for new credentials post-recovery
 const pendingCredentials = new Map(); // userId -> { passwordHash, expiresAt }
@@ -9,16 +19,22 @@ const pendingCredentials = new Map(); // userId -> { passwordHash, expiresAt }
 // userId -> { threshold: number, totalShares: number, collectedShares: string[] }
 const shareRegistry = new Map();
 
-import { hashPhrase, generateRecoveryPhrase, validatePhraseFormat } from './recoveryPhrase.js';
-import { hashPassword } from '../auth/password.js';
-import logger from '../config/logger.js';
+const DUMMY_SALT = Buffer.alloc(16, 0);
+const HASH_BYTES = 32;
+
+function digestBuffer(hash) {
+  const digest = Buffer.from(hash, 'hex');
+  return digest.length === HASH_BYTES ? digest : Buffer.alloc(HASH_BYTES);
+}
 
 // ── Recovery phrase ──────────────────────────────────────────────────────────
 
 export function setupRecoveryPhrase(userId) {
   const phrase = generateRecoveryPhrase(12);
+  const { hash, salt } = createPhraseHash(phrase);
   userPhrases.set(userId, {
-    phraseHash: hashPhrase(phrase),
+    phraseHash: hash,
+    phraseSalt: salt,
     createdAt: new Date().toISOString(),
     usedAt: null,
   });
@@ -27,10 +43,15 @@ export function setupRecoveryPhrase(userId) {
 }
 
 export function verifyRecoveryPhrase(userId, phrase) {
-  if (!validatePhraseFormat(phrase)) return false;
   const stored = userPhrases.get(userId);
-  if (!stored) return false;
-  return stored.phraseHash === hashPhrase(phrase);
+  const salt = stored?.phraseSalt ? Buffer.from(stored.phraseSalt, 'hex') : DUMMY_SALT;
+  const expected = stored ? digestBuffer(stored.phraseHash) : Buffer.alloc(HASH_BYTES);
+
+  // Run the KDF and fixed-length comparison for every failure path, including
+  // unknown users and malformed phrases, before returning the format result.
+  const candidate = digestBuffer(hashPhrase(typeof phrase === 'string' ? phrase : '', salt));
+  const hashesMatch = crypto.timingSafeEqual(candidate, expected);
+  return validatePhraseFormat(phrase) && Boolean(stored) && hashesMatch;
 }
 
 export function markPhraseUsed(userId) {
